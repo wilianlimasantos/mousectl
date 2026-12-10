@@ -1,0 +1,40 @@
+# Rust / Cargo build output
+/target
+**/*.rs.bk
+*.pdb
+
+# Backups, merge leftovers and scratch files
+*.orig
+*.rej
+*.bak
+*.tmp
+*.swp
+*.swo
+*~
+.#*
+*.log
+core
+core.*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.iml
+
+# Local reverse-engineering material and vendor binaries (never publish)
+*.exe
+*.dll
+*.msi
+*.dmp
+/reference/
+/mouse-reference/
+
+# Local per-user mousectl state (lives in ~/.config/mousectl, never in the repo)
+last_profile.toml
+profiles.toml
+
+# Claude Code local settings
+.claude/

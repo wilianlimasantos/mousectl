@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=mousectl
+GenericName=Mouse Onboard Memory Manager
+GenericName[pt_BR]=Gerenciador de memória interna do mouse
+Comment=Configure DPI, polling rate, buttons and RGB lighting of Logitech G203 and Fantech Phantom II VX6 mice directly in their onboard memory
+Comment[pt_BR]=Configure DPI, polling rate, botões e iluminação dos mouses Logitech G203 e Fantech Phantom II VX6 direto na memória interna
+Exec=mousectl
+Icon=mousectl
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=mouse;logitech;g203;g102;fantech;vx6;phantom;dpi;rgb;lightsync;polling;hidpp;onboard;
+StartupNotify=true
+StartupWMClass=mousectl

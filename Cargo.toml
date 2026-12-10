@@ -1,0 +1,15 @@
+[package]
+name = "mousectl"
+version = "0.1.0"
+edition = "2021"
+description = "Linux GUI & CLI to configure gaming mice onboard memory over HID++ 2.0 (Logitech G203 LIGHTSYNC, Fantech Phantom II VX6)"
+license = "MIT"
+readme = "README.md"
+keywords = ["logitech", "hidpp", "mouse", "rgb", "fantech"]
+categories = ["hardware-support", "command-line-utilities", "gui"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+hidapi = { version = "2.6", default-features = false, features = ["linux-native"] }
+thiserror = "2.0"
