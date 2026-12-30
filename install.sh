@@ -47,7 +47,7 @@ say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 
 if [[ $UNINSTALL -eq 1 ]]; then
   say "Removing mousectl"
-  $SUDO rm -f "$BIN_DIR/mousectl" "$UDEV_DIR/99-mousectl.rules"
+  $SUDO rm -f "$BIN_DIR/mousectl" "$UDEV_DIR/70-mousectl.rules" "$UDEV_DIR/99-mousectl.rules"
   rm -f "$APPS_DIR/mousectl.desktop" "$ICON_DIR/mousectl.svg"
   if [[ -z "$DESTDIR" ]]; then
     $SUDO udevadm control --reload-rules
@@ -60,7 +60,8 @@ fi
 if [[ $DO_BUILD -eq 1 ]]; then
   command -v cargo >/dev/null || { echo "cargo not found: install Rust (https://rustup.rs) / instale o Rust." >&2; exit 1; }
   say "Building (cargo build --release)"
-  (cd "$ROOT" && cargo build --release)
+  # Keep the builder's home directory out of the installed binary (panic messages embed paths).
+  (cd "$ROOT" && RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~" cargo build --release)
 fi
 [[ -x "$ROOT/target/release/mousectl" ]] || { echo "target/release/mousectl not found; run without --no-build." >&2; exit 1; }
 
@@ -68,12 +69,16 @@ say "Installing binary -> $BIN_DIR/mousectl"
 $SUDO install -Dm755 "$ROOT/target/release/mousectl" "$BIN_DIR/mousectl"
 
 if [[ $DO_UDEV -eq 1 ]]; then
-  say "Installing udev rule -> $UDEV_DIR/99-mousectl.rules"
-  $SUDO install -Dm644 "$ROOT/data/99-mousectl.rules" "$UDEV_DIR/99-mousectl.rules"
+  say "Installing udev rule -> $UDEV_DIR/70-mousectl.rules"
+  $SUDO install -Dm644 "$ROOT/data/70-mousectl.rules" "$UDEV_DIR/70-mousectl.rules"
+  # The restore rule runs the binary by absolute path: follow a custom PREFIX.
+  $SUDO sed -i "s|/usr/local/bin/mousectl|${PREFIX}/bin/mousectl|g" "$UDEV_DIR/70-mousectl.rules"
+  $SUDO rm -f "$UDEV_DIR/99-mousectl.rules"  # old name: too late for TAG+="uaccess"
   if [[ -z "$DESTDIR" ]]; then
     $SUDO udevadm control --reload-rules
     # 'change' refreshes permissions of the already-plugged mouse without re-running the restore rule.
     $SUDO udevadm trigger --subsystem-match=usb --subsystem-match=hidraw --action=change
+    $SUDO udevadm settle --timeout=10 || true
   fi
 fi
 

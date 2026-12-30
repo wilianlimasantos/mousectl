@@ -99,6 +99,10 @@ fn restore_once(
     config: &OnboardProfileConfig,
 ) -> Result<()> {
     let mut mouse = driver::open_mouse(opts.vid, opts.pid)?;
+    // The saved profile is a Logitech snapshot; never push it to an X11.
+    if mouse.driver_name() == driver::attack_shark_x11::DRIVER_NAME {
+        return Err(crate::error::MouseError::DeviceNotFound);
+    }
     mouse.set_request_timeout(RESTORE_REQUEST_TIMEOUT_MS);
     let info = mouse.info()?;
     if flash_matches_config(&info, config) {

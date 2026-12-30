@@ -4,8 +4,9 @@
 //! [`paint_body`] → [`paint_button`] for every hotspot → optional [`paint_dpi_indicator`].
 
 use super::led_sim::{lerp_color, scale_color, LedFrame, DARK, N};
+use crate::ui::theme;
 use eframe::egui::{
-    epaint::Mesh, pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect,
+    epaint::{Mesh, Shadow}, pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect,
     Shape, Stroke, StrokeKind,
 };
 
@@ -13,6 +14,7 @@ use eframe::egui::{
 pub enum MouseModel {
     LogitechG203,
     FantechVx6,
+    AttackSharkX11,
 }
 
 /// A clickable physical button on the drawing. `idx` is the driver button index (B1 = 0).
@@ -142,6 +144,40 @@ pub fn layout(model: MouseModel, canvas: Rect) -> ArtLayout {
             dpi_button: Rect::from_center_size(pos2(cx, top + 92.0), vec2(18.0, 22.0)),
             zone_spots: [Pos2::ZERO; 3],
         },
+        MouseModel::AttackSharkX11 => {
+            let dpi = Rect::from_center_size(pos2(cx, top + 100.0), vec2(18.0, 22.0));
+            let side = |y| Rect::from_center_size(pos2(cx - 64.0, top + y), vec2(14.0, 38.0));
+            ArtLayout {
+                model,
+                canvas,
+                body,
+                hotspots: vec![
+                    hot(
+                        0,
+                        Rect::from_min_max(pos2(cx - 58.0, top + 16.0), pos2(cx - 3.0, top + 112.0)),
+                        pos2(l, canvas.top() + 18.0),
+                        true,
+                    ),
+                    hot(
+                        1,
+                        Rect::from_min_max(pos2(cx + 3.0, top + 16.0), pos2(cx + 58.0, top + 112.0)),
+                        pos2(r, canvas.top() + 18.0),
+                        false,
+                    ),
+                    hot(
+                        2,
+                        Rect::from_center_size(pos2(cx, top + 52.0), vec2(20.0, 46.0)),
+                        pos2(r, canvas.top() + 72.0),
+                        false,
+                    ),
+                    hot(3, side(174.0), pos2(l, canvas.top() + 216.0), true),
+                    hot(4, side(130.0), pos2(l, canvas.top() + 150.0), true),
+                    hot(5, dpi, pos2(r, canvas.top() + 132.0), false),
+                ],
+                dpi_button: dpi,
+                zone_spots: [Pos2::ZERO; 3],
+            }
+        }
     }
 }
 
@@ -233,7 +269,136 @@ fn outline_vx6(body: Rect) -> Vec<Pos2> {
     closed_spline(&at(o, &pts), 8)
 }
 
-/// Draw a polyline whose colour follows `frame` (sample `u` = position along the strip).
+fn outline_x11(body: Rect) -> Vec<Pos2> {
+    let (cx, top) = (body.center().x, body.top());
+    let half = [
+        (0.0, 2.0),
+        (46.0, 8.0),
+        (66.0, 46.0),
+        (62.0, 122.0),
+        (60.0, 170.0),
+        (72.0, 228.0),
+        (58.0, 278.0),
+        (0.0, 294.0),
+    ];
+    let mut pts: Vec<Pos2> = half.iter().map(|&(x, y)| pos2(cx + x, top + y)).collect();
+    pts.extend(
+        half.iter()
+            .rev()
+            .filter(|&&(x, _)| x > 0.0)
+            .map(|&(x, y)| pos2(cx - x, top + y)),
+    );
+    closed_spline(&pts, 16)
+}
+
+fn paint_x11_details(p: &Painter, lay: &ArtLayout, led: &LedFrame) {
+    let (cx, top) = (lay.body.center().x, lay.body.top());
+    for idx in 0..2 {
+        let ring = x11_plate(lay.body, idx);
+        let c = centroid(&ring);
+        for (dy, alpha) in [(4.0, 45), (2.0, 80)] {
+            let under: Vec<Pos2> = ring.iter().map(|q| *q + vec2(0.0, dy)).collect();
+            let black = Color32::from_black_alpha(alpha);
+            fill_fan(p, c + vec2(0.0, dy), &under, black, black);
+        }
+        fill_fan(p, c, &ring, Color32::from_rgb(45, 55, 75), Color32::from_rgb(35, 43, 59));
+        p.add(Shape::closed_line(ring, Stroke::new(1.0_f32, Color32::from_rgb(62, 76, 102))));
+    }
+    drop_shadow(p, Rect::from_center_size(pos2(cx, top + 52.0), vec2(14.0, 42.0)), 6);
+    drop_shadow(p, lay.dpi_button, 6);
+    for hs in lay.hotspots.iter().filter(|h| h.idx == 3 || h.idx == 4) {
+        drop_shadow(p, hs.rect, 6);
+    }
+    wheel(p, Rect::from_center_size(pos2(cx, top + 52.0), vec2(14.0, 42.0)), led);
+    dpi_button(p, lay.dpi_button);
+    for hs in lay.hotspots.iter().filter(|h| h.idx == 3 || h.idx == 4) {
+        side_button(p, hs.rect);
+    }
+    // Never darker than an unlit logo, so it stays readable at the bottom of a breath.
+    let lit = led.zones()[1];
+    let color = if led.on {
+        Color32::from_rgb(
+            lit.r().max(DARK.r() * 2),
+            lit.g().max(DARK.g() * 2),
+            lit.b().max(DARK.b() * 2),
+        )
+    } else {
+        DARK
+    };
+    p.text(
+        pos2(cx, top + 222.0),
+        Align2::CENTER_CENTER,
+        "X11",
+        FontId::proportional(26.0),
+        color,
+    );
+}
+
+/// Soft light under the X11. It swells with the colour's intensity (breathing) and sways a
+/// little (neon); additive, so a dim colour fades out instead of darkening the stage.
+fn x11_aura(p: &Painter, lay: &ArtLayout, color: Color32, t: f32) {
+    const RINGS: u32 = 10;
+    const SIDES: u32 = 40;
+    let strength = f32::from(color.r().max(color.g()).max(color.b())) / 255.0;
+    let centre = pos2(
+        lay.body.center().x + (t * 0.7).sin() * 10.0,
+        lay.body.top() + 205.0 + (t * 0.5).cos() * 6.0,
+    );
+    let radius = vec2(132.0, 156.0) * (0.82 + 0.18 * strength);
+    let mut mesh = Mesh::default();
+    for ring in 0..=RINGS {
+        let d = ring as f32 / RINGS as f32;
+        let a = (1.0 - d) * (1.0 - d) * 0.42;
+        let c = Color32::from_rgb_additive(
+            (f32::from(color.r()) * a) as u8,
+            (f32::from(color.g()) * a) as u8,
+            (f32::from(color.b()) * a) as u8,
+        );
+        for side in 0..SIDES {
+            let angle = side as f32 / SIDES as f32 * std::f32::consts::TAU;
+            mesh.colored_vertex(centre + vec2(angle.cos(), angle.sin()) * radius * d, c);
+        }
+    }
+    for ring in 0..RINGS {
+        for side in 0..SIDES {
+            let (a, b) = (ring * SIDES + side, ring * SIDES + (side + 1) % SIDES);
+            mesh.add_triangle(a, a + SIDES, b + SIDES);
+            mesh.add_triangle(a, b + SIDES, b);
+        }
+    }
+    p.with_clip_rect(lay.canvas.shrink(1.0)).add(Shape::mesh(mesh));
+}
+
+/// The shaped left (`idx` 0) or right main button of the X11.
+fn x11_plate(body: Rect, idx: usize) -> Vec<Pos2> {
+    let side = if idx == 0 { -1.0 } else { 1.0 };
+    let o = pos2(body.center().x, body.top());
+    let mirror = |pts: &[(f32, f32)]| {
+        at(o, &pts.iter().map(|&(x, y)| (x * side, y)).collect::<Vec<_>>())
+    };
+    let mut ring = open_spline(
+        &mirror(&[(3.0, 10.0), (41.0, 15.0), (59.0, 45.0), (57.5, 80.0), (55.5, 111.0)]),
+        8,
+    );
+    ring.extend(mirror(&[(3.0, 121.0)]));
+    ring
+}
+
+fn centroid(ring: &[Pos2]) -> Pos2 {
+    let sum = ring.iter().fold(vec2(0.0, 0.0), |acc, q| acc + q.to_vec2());
+    (sum / ring.len() as f32).to_pos2()
+}
+
+fn drop_shadow(p: &Painter, rect: Rect, radius: u8) {
+    let shadow = Shadow {
+        offset: [0, 3],
+        blur: 7,
+        spread: 1,
+        color: Color32::from_black_alpha(110),
+    };
+    p.add(shadow.as_shape(rect, CornerRadius::same(radius)));
+}
+
 fn led_polyline(p: &Painter, pts: &[Pos2], width: f32, frame: &LedFrame, glow: bool) {
     let n = pts.len();
     for i in 0..n - 1 {
@@ -250,8 +415,8 @@ fn led_polyline(p: &Painter, pts: &[Pos2], width: f32, frame: &LedFrame, glow: b
 
 // ---- body -------------------------------------------------------------------------------------
 
-/// Paint cable, silhouette, plates, LEDs and logo. `t` is only used for subtle idle shimmer.
-pub fn paint_body(p: &Painter, lay: &ArtLayout, led: &LedFrame, _t: f32) {
+/// Paint cable, silhouette, plates, LEDs and logo. `t` only drives the drift of the X11 aura.
+pub fn paint_body(p: &Painter, lay: &ArtLayout, led: &LedFrame, t: f32) {
     let body = lay.body;
     let cx = body.center().x;
     let top = body.top();
@@ -261,8 +426,8 @@ pub fn paint_body(p: &Painter, lay: &ArtLayout, led: &LedFrame, _t: f32) {
     p.rect(
         canvas,
         CornerRadius::same(14),
-        Color32::from_rgb(10, 13, 20),
-        Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 66)),
+        theme::CRUST,
+        Stroke::new(1.0_f32, theme::BORDER),
         StrokeKind::Inside,
     );
     let [z0, z1, z2] = led.zones();
@@ -281,6 +446,7 @@ pub fn paint_body(p: &Painter, lay: &ArtLayout, led: &LedFrame, _t: f32) {
                 p.circle_filled(pos2(cx + 84.0, gy), 84.0, z2.gamma_multiply(0.09));
                 p.circle_filled(pos2(cx, top + 214.0), 70.0, z1.gamma_multiply(0.10));
             }
+            MouseModel::AttackSharkX11 => x11_aura(p, lay, z1, t),
         }
     }
 
@@ -293,6 +459,7 @@ pub fn paint_body(p: &Painter, lay: &ArtLayout, led: &LedFrame, _t: f32) {
     let ring = match lay.model {
         MouseModel::LogitechG203 => outline_g203(body),
         MouseModel::FantechVx6 => outline_vx6(body),
+        MouseModel::AttackSharkX11 => outline_x11(body),
     };
     let centre = pos2(cx, top + 150.0);
     // shadow + rim + gradient body
@@ -305,6 +472,7 @@ pub fn paint_body(p: &Painter, lay: &ArtLayout, led: &LedFrame, _t: f32) {
     match lay.model {
         MouseModel::LogitechG203 => paint_g203_details(p, lay, led),
         MouseModel::FantechVx6 => paint_vx6_details(p, lay, led),
+        MouseModel::AttackSharkX11 => paint_x11_details(p, lay, led),
     }
 }
 
@@ -493,6 +661,8 @@ fn paint_vx6_details(p: &Painter, lay: &ArtLayout, led: &LedFrame) {
 pub struct ButtonPaint<'a> {
     pub selected: bool,
     pub hovered: bool,
+    /// Strength of the hover highlight, 0..=1.
+    pub hover: f32,
     pub show_callout: bool,
     pub accent: Color32,
     pub accent_dim: Color32,
@@ -515,20 +685,28 @@ pub fn pill_rect(lay: &ArtLayout, hs: &Hotspot) -> Rect {
 pub fn paint_button(p: &Painter, lay: &ArtLayout, hs: &Hotspot, bp: &ButtonPaint) {
     let rect = hs.rect;
     let radius = if hs.idx == 2 { 6 } else if hs.rect.width() > 30.0 { 14 } else { 8 };
-    if bp.selected || bp.hovered {
+    let glow = if bp.selected { 1.0 } else { bp.hover };
+    if glow > 0.0 && lay.model == MouseModel::AttackSharkX11 && hs.idx < 2 {
+        // Follow the shape of the button instead of its click rectangle.
+        let ring = x11_plate(lay.body, hs.idx);
+        let fill = bp.accent.gamma_multiply(if bp.selected { 0.34 } else { 0.22 * glow });
+        fill_fan(p, centroid(&ring), &ring, fill, fill);
+        let width = if bp.selected { 2.0_f32 } else { 1.5_f32 };
+        p.add(Shape::closed_line(ring, Stroke::new(width, bp.accent.gamma_multiply(glow))));
+    } else if glow > 0.0 {
         let pulse = if bp.selected { 0.5 + 0.5 * (bp.time * 4.0).sin() } else { 0.5 };
         p.rect(
             rect.expand(3.0 + pulse * 1.5),
             CornerRadius::same(radius + 3),
-            bp.accent.gamma_multiply(0.10 + 0.08 * pulse),
-            Stroke::new(1.0_f32, bp.accent.gamma_multiply(0.45)),
+            bp.accent.gamma_multiply((0.10 + 0.08 * pulse) * glow),
+            Stroke::new(1.0_f32, bp.accent.gamma_multiply(0.45 * glow)),
             StrokeKind::Outside,
         );
         p.rect(
             rect,
             CornerRadius::same(radius),
-            bp.accent.gamma_multiply(if bp.selected { 0.34 } else { 0.18 }),
-            Stroke::new(if bp.selected { 2.0_f32 } else { 1.4_f32 }, bp.accent),
+            bp.accent.gamma_multiply(if bp.selected { 0.34 } else { 0.18 * glow }),
+            Stroke::new(if bp.selected { 2.0_f32 } else { 1.4_f32 }, bp.accent.gamma_multiply(glow)),
             StrokeKind::Inside,
         );
     }
@@ -549,12 +727,12 @@ pub fn paint_button(p: &Painter, lay: &ArtLayout, hs: &Hotspot, bp: &ButtonPaint
     let start = if hs.left { pos2(rect.left(), rect.center().y) } else { pos2(rect.right(), rect.center().y) };
     let end = if hs.left { pos2(pill.right(), pill.center().y) } else { pos2(pill.left(), pill.center().y) };
     let active = bp.selected || bp.hovered;
-    let border = Color32::from_rgb(38, 48, 66);
+    let border = theme::BORDER;
     p.line_segment([start, end], Stroke::new(if active { 1.6_f32 } else { 1.0_f32 }, if active { bp.accent } else { border }));
     p.rect(
         pill,
         CornerRadius::same(7),
-        if bp.selected { bp.accent_dim } else { Color32::from_rgb(19, 24, 34) },
+        if bp.selected { bp.accent_dim } else { theme::CARD },
         Stroke::new(if active { 1.5_f32 } else { 1.0_f32 }, if active { bp.accent } else { border }),
         StrokeKind::Inside,
     );
@@ -564,14 +742,14 @@ pub fn paint_button(p: &Painter, lay: &ArtLayout, hs: &Hotspot, bp: &ButtonPaint
         Align2::LEFT_TOP,
         bp.label,
         FontId::proportional(9.5),
-        if active { bp.accent } else { Color32::from_rgb(144, 160, 182) },
+        if active { bp.accent } else { theme::MUTED },
     );
     clip.text(
         pill.left_top() + vec2(6.0, 18.0),
         Align2::LEFT_TOP,
         bp.action,
         FontId::proportional(10.0),
-        Color32::from_rgb(241, 245, 249),
+        theme::TEXT,
     );
 }
 
@@ -596,7 +774,7 @@ pub fn paint_dpi_indicator(p: &Painter, lay: &ArtLayout, text: &str, color: Colo
     p.rect(
         badge,
         CornerRadius::same(9),
-        Color32::from_rgb(14, 22, 32),
+        theme::CARD,
         Stroke::new(1.5_f32, color),
         StrokeKind::Inside,
     );
@@ -631,7 +809,9 @@ mod tests {
         let v = layout(MouseModel::FantechVx6, canvas);
         assert_eq!(g.hotspots.len(), 6);
         assert_eq!(v.hotspots.len(), 5);
-        for l in [&g, &v] {
+        let x = layout(MouseModel::AttackSharkX11, canvas);
+        assert_eq!(x.hotspots.len(), 6);
+        for l in [&g, &v, &x] {
             for h in &l.hotspots {
                 assert!(canvas.contains_rect(h.rect), "button {} outside canvas", h.idx);
             }

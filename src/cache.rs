@@ -1,0 +1,276 @@
+//! Last state read from each mouse, so the GUI can draw it before the hardware answers.
+//!
+//! Stored as `gui-cache-<vid>-<pid>.toml` in the config directory: a regular profile table (so the
+//! profile parser reads the settings) plus `cache_*` keys, which that parser ignores. It is only
+//! ever displayed; nothing is written to a mouse from it.
+
+use crate::driver::attack_shark_x11::{self as x11, Battery};
+use crate::driver::{
+    fantech_vx6, DeviceInfo, DriverCaps, LightingEffect, NativeLedState, OnboardProfileConfig,
+    OnboardSlotInfo, PowerSettings,
+};
+use crate::profiles::{self, SavedProfile};
+use std::path::{Path, PathBuf};
+
+pub struct Cached {
+    pub info: DeviceInfo,
+    pub battery: Option<Battery>,
+}
+
+fn file_name(vid: u16, pid: u16) -> String {
+    format!("gui-cache-{vid:04x}-{pid:04x}.toml")
+}
+
+/// `lighting` is what the GUI knows is committed (it may be a RAM-only 3-Zone palette).
+pub fn save(dir: &Path, info: &DeviceInfo, lighting: Option<LightingEffect>, battery: Option<Battery>) {
+    let path = dir.join(file_name(info.vendor_id, info.product_id));
+    if let Err(e) = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&path, serialize(info, lighting, battery)))
+    {
+        eprintln!("[mousectl][warn] could not write {}: {e}", path.display());
+    }
+}
+
+/// The cache of `key`, or without one the most recently written cache of any mouse.
+pub fn load(dir: &Path, key: Option<(u16, u16)>) -> Option<Cached> {
+    let path = match key {
+        Some((v, p)) => dir.join(file_name(v, p)),
+        None => newest(dir)?,
+    };
+    parse(&std::fs::read_to_string(path).ok()?)
+}
+
+fn newest(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("gui-cache-"))
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.path())
+}
+
+fn text(s: &str) -> String {
+    s.replace(['"', '\\', '\n', '\r'], " ")
+}
+
+fn serialize(info: &DeviceInfo, lighting: Option<LightingEffect>, battery: Option<Battery>) -> String {
+    let stages = if info.dpi_stages.is_empty() {
+        info.current_dpi.into_iter().collect()
+    } else {
+        info.dpi_stages.clone()
+    };
+    let config = OnboardProfileConfig {
+        target_sector: info.active_profile_sector,
+        dpi_stages: stages,
+        default_dpi_index: info.default_dpi_index.unwrap_or(0),
+        dpi_shift_index: info.dpi_shift_index.unwrap_or(0),
+        polling_rate_hz: info.polling_rate_hz.unwrap_or(1000),
+        lighting: lighting
+            .or(info.lighting_effect)
+            .unwrap_or(LightingEffect::Off),
+        idle_lighting: info.idle_lighting,
+        buttons: Some(info.buttons.clone()),
+        g_shift_buttons: Some(info.g_shift_buttons.clone()),
+    };
+    let mut out = profiles::serialize_profiles_toml(&[SavedProfile {
+        name: "gui-cache".into(),
+        config,
+    }]);
+    let mut put = |key: &str, value: String| out.push_str(&format!("cache_{key} = {value}\n"));
+    put("driver", text(&info.driver));
+    put("product", text(&info.product_name));
+    put("vid", info.vendor_id.to_string());
+    put("pid", info.product_id.to_string());
+    if let Some(on) = info.onboard_mode {
+        put("onboard", on.to_string());
+    }
+    if let Some(dpi) = info.current_dpi {
+        put("current_dpi", dpi.to_string());
+    }
+    if let Some(i) = info.active_dpi_index {
+        put("active_dpi_index", i.to_string());
+    }
+    if let Some(n) = info.native_led {
+        put(
+            "native",
+            format!("{},{},{},{}", n.mode, n.speed, n.brightness, n.color_mask),
+        );
+    }
+    if let Some(p) = info.power {
+        let num = |v: Option<u8>| v.map(|v| v.to_string()).unwrap_or_default();
+        let flag = |v: Option<bool>| v.map(|v| u8::from(v).to_string()).unwrap_or_default();
+        put(
+            "power",
+            [
+                num(p.deep_sleep_minutes),
+                num(p.sleep_half_minutes),
+                num(p.debounce_ms),
+                flag(p.angle_snap),
+                flag(p.ripple_control),
+            ]
+            .join(","),
+        );
+    }
+    for (name, value) in &info.extra_details {
+        // The only detail a panel reads (VX6 active profile).
+        if name == "Header" {
+            put("header", text(value));
+        }
+    }
+    for s in &info.onboard_slots {
+        put(
+            "slot",
+            format!(
+                "{},{},{},{},{}",
+                s.sector,
+                u8::from(s.enabled),
+                u8::from(s.is_rom),
+                u8::from(s.is_active),
+                text(&s.label)
+            ),
+        );
+    }
+    if let Some(b) = battery {
+        put("battery", format!("{},{}", b.percent, u8::from(b.charging)));
+    }
+    out
+}
+
+fn parse(content: &str) -> Option<Cached> {
+    let config = profiles::parse_profiles_toml(content)
+        .ok()?
+        .into_iter()
+        .next()?
+        .config;
+    let values = |key: &str| -> Vec<&str> {
+        let prefix = format!("cache_{key} = ");
+        content.lines().filter_map(|l| l.strip_prefix(&prefix)).collect()
+    };
+    let one = |key: &str| values(key).first().copied();
+
+    let driver = one("driver")?.to_string();
+    let caps = match driver.as_str() {
+        "logitech-g203" => DriverCaps::logitech_g203(),
+        "fantech-vx6" => fantech_vx6::CAPS,
+        x11::DRIVER_NAME => x11::CAPS,
+        _ => return None,
+    };
+    let dpi_range = match driver.as_str() {
+        x11::DRIVER_NAME => (x11::DPI_MIN, x11::DPI_MAX),
+        "fantech-vx6" => (fantech_vx6::snap_dpi(0), fantech_vx6::snap_dpi(u16::MAX)),
+        _ => (200, 8000),
+    };
+    let native_led = one("native").and_then(|v| {
+        let n: Vec<u8> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+        (n.len() == 4).then(|| NativeLedState {
+            mode: n[0],
+            speed: n[1],
+            brightness: n[2],
+            color_mask: n[3],
+        })
+    });
+    let power = one("power").map(|v| {
+        let mut fields = v.split(',').map(|x| x.parse::<u8>().ok());
+        let mut next = || fields.next().flatten();
+        PowerSettings {
+            deep_sleep_minutes: next(),
+            sleep_half_minutes: next(),
+            debounce_ms: next(),
+            angle_snap: next().map(|v| v != 0),
+            ripple_control: next().map(|v| v != 0),
+        }
+    });
+    let onboard_slots = values("slot")
+        .into_iter()
+        .filter_map(|v| {
+            let mut f = v.splitn(5, ',');
+            Some(OnboardSlotInfo {
+                sector: f.next()?.parse().ok()?,
+                enabled: f.next()? == "1",
+                is_rom: f.next()? == "1",
+                is_active: f.next()? == "1",
+                label: f.next()?.to_string(),
+            })
+        })
+        .collect();
+    let battery = one("battery").and_then(|v| {
+        let (percent, charging) = v.split_once(',')?;
+        Some(Battery {
+            percent: percent.parse().ok()?,
+            charging: charging == "1",
+        })
+    });
+
+    let supported_polling_rates = vec![125, 250, 500, 1000];
+    let info = DeviceInfo {
+        product_name: one("product")?.to_string(),
+        vendor_id: one("vid")?.parse().ok()?,
+        product_id: one("pid")?.parse().ok()?,
+        serial: None,
+        hid_path: String::new(),
+        onboard_mode: one("onboard").map(|v| v == "true"),
+        active_profile_sector: config.target_sector,
+        onboard_slots,
+        profile_format: None,
+        polling_rate_hz: Some(config.polling_rate_hz),
+        supported_polling_rates,
+        current_dpi: one("current_dpi").and_then(|v| v.parse().ok()),
+        dpi_range,
+        dpi_stages: config.dpi_stages,
+        default_dpi_index: Some(config.default_dpi_index),
+        dpi_shift_index: caps.dpi_shift.then_some(config.dpi_shift_index),
+        active_dpi_index: one("active_dpi_index").and_then(|v| v.parse().ok()),
+        button_count: caps.button_count,
+        buttons: config
+            .buttons
+            .unwrap_or_default()
+            .into_iter()
+            .take(caps.button_count)
+            .collect(),
+        g_shift_buttons: if caps.g_shift {
+            config.g_shift_buttons.unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+        lighting_effect: (driver != "fantech-vx6").then_some(config.lighting),
+        idle_lighting: config.idle_lighting,
+        lighting_summary: None,
+        extra_details: one("header")
+            .map(|h| vec![("Header".into(), h.to_string())])
+            .unwrap_or_default(),
+        caps,
+        native_led,
+        power,
+        driver,
+    };
+    Some(Cached { info, battery })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_state_round_trips() {
+        let text = "[[profiles]]\nname = \"c\"\npolling_rate_hz = 500\ndpi_stages = [800, 22000]\n\
+                    default_dpi_index = 1\nrgb_mode = \"fixed\"\nrgb_color = \"#00FF00\"\n\
+                    cache_driver = attackshark-x11\ncache_product = X11\ncache_vid = 7511\n\
+                    cache_pid = 64096\ncache_native = 3,3,8,0\ncache_power = 10,1,4,0,1\n\
+                    cache_battery = 58,0\n";
+        let first = parse(text).unwrap();
+        let again = parse(&serialize(&first.info, None, first.battery)).unwrap();
+        assert_eq!(again.info.dpi_stages, [800, 22000]);
+        assert_eq!(again.info.default_dpi_index, Some(1));
+        assert_eq!(again.info.polling_rate_hz, Some(500));
+        assert_eq!(again.info.lighting_effect, first.info.lighting_effect);
+        assert_eq!(again.info.native_led, first.info.native_led);
+        assert_eq!(again.info.power, first.info.power);
+        assert_eq!(again.info.power.unwrap().ripple_control, Some(true));
+        assert_eq!(again.battery.unwrap().percent, 58);
+    }
+
+    #[test]
+    fn unknown_driver_is_ignored() {
+        assert!(parse("[[profiles]]\nname = \"c\"\ncache_driver = other\n").is_none());
+    }
+}

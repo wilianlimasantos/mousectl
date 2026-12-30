@@ -3,3 +3,4 @@
 
 pub mod art;
 pub mod led_sim;
+pub mod theme;

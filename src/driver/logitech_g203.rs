@@ -87,6 +87,7 @@ pub fn try_open(
             return Ok(None);
         }
     }
+    let mut failure = None;
     for dev in api.device_list() {
         if dev.vendor_id() != LOGITECH_VID {
             continue;
@@ -117,20 +118,26 @@ pub fn try_open(
             .unwrap_or("Logitech G203")
             .to_string();
         let serial = dev.serial_number().map(|s| s.to_string());
-        let transport = HidppTransport::open(
+        let transport = match HidppTransport::open(
             api,
             dev.vendor_id(),
             dev.product_id(),
             &path,
             product_name,
             serial,
-        )?;
+        ) {
+            Ok(transport) => transport,
+            Err(e) => {
+                crate::driver::keep_failure(&mut failure, e);
+                continue;
+            }
+        };
         return Ok(Some(LogitechG203Driver {
             transport,
             _hw_lock: hw_lock,
         }));
     }
-    Ok(None)
+    failure.map_or(Ok(None), Err)
 }
 
 pub struct LogitechG203Driver {
@@ -969,6 +976,7 @@ impl MouseDriver for LogitechG203Driver {
             extra_details: extra,
             caps: crate::driver::DriverCaps::logitech_g203(),
             native_led: None,
+            power: None,
         })
     }
 

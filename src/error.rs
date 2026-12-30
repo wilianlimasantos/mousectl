@@ -13,6 +13,9 @@ pub enum MouseError {
         source: hidapi::HidError,
     },
 
+    #[error("Permission denied on {path}: the udev rule for this mouse is missing or not applied. Run ./install.sh (or `mousectl udev-rules | sudo tee /etc/udev/rules.d/70-mousectl.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw`), then replug the mouse")]
+    PermissionDenied { path: String },
+
     #[error("HID I/O error: {0}")]
     Hid(#[from] hidapi::HidError),
 

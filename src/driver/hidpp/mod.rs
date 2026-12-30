@@ -79,11 +79,7 @@ impl HidppTransport {
             .map_err(|_| MouseError::InvalidArgument(format!("Invalid HID path: {path}")))?;
         let device = api
             .open_path(&c_path)
-            .map_err(|source| MouseError::OpenFailed {
-                vid: vendor_id,
-                pid: product_id,
-                source,
-            })?;
+            .map_err(|source| crate::driver::open_error(vendor_id, product_id, path, source))?;
         Ok(Self {
             device,
             dev_index: DEVICE_INDEX_WIRED,

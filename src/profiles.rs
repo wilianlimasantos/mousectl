@@ -451,7 +451,8 @@ impl RawProfileBuilder {
         let stages = if self.dpi_stages.is_empty() {
             vec![800]
         } else {
-            self.dpi_stages.into_iter().take(5).collect()
+            // 8 is the most any supported mouse holds (Attack Shark X11).
+            self.dpi_stages.into_iter().take(8).collect()
         };
         let default_dpi_index = (self.default_dpi_index as usize).min(stages.len() - 1) as u8;
         let dpi_shift_index = (self.dpi_shift_index as usize).min(stages.len() - 1) as u8;

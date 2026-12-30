@@ -1,3 +1,5 @@
+pub mod attack_shark_x11;
+pub mod attack_shark_x11_buttons;
 pub mod fantech_vx6;
 pub mod hidpp;
 pub mod logitech_g203;
@@ -101,6 +103,18 @@ pub struct NativeLighting {
     pub brightness: Option<u8>,
     /// 7-colour cycle enable mask, bit `i` = palette colour `i`.
     pub color_mask: Option<u8>,
+}
+
+/// Sleep, debounce and sensor switches; `None` keeps the current hardware value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerSettings {
+    /// Deep sleep delay in minutes.
+    pub deep_sleep_minutes: Option<u8>,
+    /// Sleep delay in units of half a minute.
+    pub sleep_half_minutes: Option<u8>,
+    pub debounce_ms: Option<u8>,
+    pub angle_snap: Option<bool>,
+    pub ripple_control: Option<bool>,
 }
 
 /// What a driver / mouse model can actually do. The GUI shows only the controls whose capability
@@ -603,7 +617,10 @@ impl ButtonAction {
             Self::Media(m) => m.label().into(),
             Self::Special(s) => s.label().into(),
             Self::Macro(steps) => format!("Macro ({} passos)", steps.len()),
-            Self::Raw(b) => format!("Raw {:02X} {:02X} {:02X} {:02X}", b[0], b[1], b[2], b[3]),
+            Self::Raw(b) => match attack_shark_x11_buttons::vendor_label(*b) {
+                Some(label) => label.into(),
+                None => format!("Raw {:02X} {:02X} {:02X} {:02X}", b[0], b[1], b[2], b[3]),
+            },
         }
     }
 }
@@ -801,6 +818,7 @@ pub struct DeviceInfo {
     pub default_dpi_index: Option<u8>,
     pub dpi_shift_index: Option<u8>,
     pub active_dpi_index: Option<u8>,
+    #[allow(dead_code)]
     pub button_count: usize,
     pub buttons: Vec<ButtonAction>,
     pub g_shift_buttons: Vec<ButtonAction>,
@@ -810,6 +828,8 @@ pub struct DeviceInfo {
     pub extra_details: Vec<(String, String)>,
     pub caps: DriverCaps,
     pub native_led: Option<NativeLedState>,
+    /// Sleep / debounce values, for mice that store them.
+    pub power: Option<PowerSettings>,
 }
 
 /// Outcome of one restore-guard tick (see `MouseDriver::guard_tick`).
@@ -874,6 +894,36 @@ pub trait MouseDriver {
     fn set_native_lighting(&mut self, _req: &NativeLighting) -> Result<()> {
         Err(MouseError::InvalidArgument(format!(
             "'{}' has no vendor-native lighting modes (use the regular `rgb` effects)",
+            self.driver_name()
+        )))
+    }
+
+    /// Sleep timers, debounce and sensor switches, for mice that store them.
+    fn set_power(&mut self, _settings: &PowerSettings) -> Result<()> {
+        Err(MouseError::InvalidArgument(format!(
+            "'{}' has no sleep/debounce settings",
+            self.driver_name()
+        )))
+    }
+
+    /// The button map with macro playback settings; `None` for mice that report their buttons
+    /// through [`DeviceInfo`] only.
+    fn read_button_map(&mut self) -> Result<Option<attack_shark_x11_buttons::ButtonMap>> {
+        Ok(None)
+    }
+
+    /// Restore the vendor application's default settings.
+    fn factory_reset(&mut self) -> Result<()> {
+        Err(MouseError::InvalidArgument(format!(
+            "'{}' does not support a factory reset",
+            self.driver_name()
+        )))
+    }
+
+    /// Store a button map (Attack Shark X11).
+    fn set_button_map(&mut self, _map: &attack_shark_x11_buttons::ButtonMap) -> Result<()> {
+        Err(MouseError::InvalidArgument(format!(
+            "'{}' does not support `buttons`",
             self.driver_name()
         )))
     }
@@ -995,16 +1045,15 @@ pub fn detect_mice() -> Result<Vec<DetectedMouse>> {
     let mut found = Vec::new();
     found.extend(logitech_g203::detect(&api));
     found.extend(fantech_vx6::detect(&api));
-    // Future drivers (e.g. Attack Shark) hook in right here:
-    // found.extend(attack_shark::detect(&api));
+    // Keep the X11 last: it must not take over as the default mouse.
+    found.extend(attack_shark_x11::detect(&api));
     Ok(found)
-
 }
 
 /// Resolve a `--device` selector to a `(vid, pid)` filter.
 ///
 /// Accepted forms: `vid:pid` (hex, e.g. `30fa:1040`), a driver alias (`g203`, `vx6`, `logitech`,
-/// `fantech`, or a full driver name from `mousectl list`) or `#N` / `N` = N-th entry (1-based) of
+/// `fantech`, `x11`, or a full driver name from `mousectl list`) or `#N` / `N` = N-th entry (1-based) of
 /// `mousectl list`.
 pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
     let s = sel.trim().to_ascii_lowercase();
@@ -1031,6 +1080,7 @@ pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
     let alias_matches = |m: &DetectedMouse| match s.as_str() {
         "g203" | "g102" | "logitech" => m.driver_name == "logitech-g203",
         "vx6" | "fantech" | "phantom" | "phantom2" => m.driver_name == "fantech-vx6",
+        "x11" | "attackshark" => m.driver_name == attack_shark_x11::DRIVER_NAME,
         other => m.driver_name == other,
     };
     mice.iter()
@@ -1038,7 +1088,7 @@ pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
         .map(|m| (m.vendor_id, m.product_id))
         .ok_or_else(|| {
             MouseError::InvalidArgument(format!(
-                "--device {sel}: no matching connected device (try `vid:pid`, `g203`, `vx6` or `#N`; see `mousectl list`)"
+                "--device {sel}: no matching connected device (try `vid:pid`, `g203`, `vx6`, `x11` or `#N`; see `mousectl list`)"
             ))
         })
 }
@@ -1063,26 +1113,68 @@ fn open_mouse_with(
     hold_hw_lock: bool,
 ) -> Result<Box<dyn MouseDriver>> {
     let api = HidApi::new()?;
+    let mut failure = None;
 
-    if let Some(driver) = logitech_g203::try_open(&api, filter_vid, filter_pid, hold_hw_lock)? {
-        return Ok(Box::new(driver));
+    match logitech_g203::try_open(&api, filter_vid, filter_pid, hold_hw_lock) {
+        Ok(Some(driver)) => return Ok(Box::new(driver)),
+        Ok(None) => {}
+        Err(e) => keep_failure(&mut failure, e),
     }
 
-    if let Some(driver) = fantech_vx6::try_open(&api, filter_vid, filter_pid, hold_hw_lock)? {
-        return Ok(Box::new(driver));
+    match fantech_vx6::try_open(&api, filter_vid, filter_pid, hold_hw_lock) {
+        Ok(Some(driver)) => return Ok(Box::new(driver)),
+        Ok(None) => {}
+        Err(e) => keep_failure(&mut failure, e),
     }
 
-    // Future drivers hook in here:
-    // if let Some(driver) = attack_shark::try_open(&api, filter_vid, filter_pid)? {
-    //     return Ok(Box::new(driver));
-    // }
+    match attack_shark_x11::try_open(&api, filter_vid, filter_pid, hold_hw_lock) {
+        Ok(Some(driver)) => return Ok(Box::new(driver)),
+        Ok(None) => {}
+        Err(e) => keep_failure(&mut failure, e),
+    }
 
-    Err(MouseError::DeviceNotFound)
+    Err(failure.unwrap_or(MouseError::DeviceNotFound))
+}
+
+/// Remember why a candidate interface could not be opened while the others are still tried. A
+/// permission problem wins over any other failure: it is the one the user can fix.
+pub(crate) fn keep_failure(slot: &mut Option<MouseError>, error: MouseError) {
+    if slot.is_none() || matches!(error, MouseError::PermissionDenied { .. }) {
+        *slot = Some(error);
+    }
+}
+
+/// Whether opening `path` read/write (as hidapi does) is refused for lack of permission.
+pub(crate) fn access_denied(path: &str) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Error for a HID interface hidapi failed to open.
+pub(crate) fn open_error(vid: u16, pid: u16, path: &str, source: hidapi::HidError) -> MouseError {
+    if access_denied(path) {
+        MouseError::PermissionDenied { path: path.into() }
+    } else {
+        MouseError::OpenFailed { vid, pid, source }
+    }
 }
 
 #[cfg(test)]
 mod selector_tests {
-    use super::resolve_device_selector;
+    use super::{keep_failure, resolve_device_selector};
+    use crate::error::MouseError;
+
+    #[test]
+    fn permission_failure_wins_over_other_open_failures() {
+        let mut slot = None;
+        keep_failure(&mut slot, MouseError::Protocol("busy".into()));
+        keep_failure(&mut slot, MouseError::PermissionDenied { path: "/dev/hidraw0".into() });
+        keep_failure(&mut slot, MouseError::Protocol("later".into()));
+        assert!(matches!(slot, Some(MouseError::PermissionDenied { .. })));
+    }
 
     #[test]
     fn vid_pid_selector_parses_without_hardware() {

@@ -142,6 +142,7 @@ pub fn try_open(
     {
         return Ok(None);
     }
+    let mut failure = None;
     for dev in api.device_list() {
         if dev.vendor_id() != FANTECH_VID
             || dev.product_id() != PID_PHANTOM_II_VX6
@@ -154,11 +155,16 @@ pub fn try_open(
         } else {
             None
         };
-        let hid = dev.open_device(api).map_err(|source| MouseError::OpenFailed {
-            vid: FANTECH_VID,
-            pid: PID_PHANTOM_II_VX6,
-            source,
-        })?;
+        let hid = match dev.open_device(api) {
+            Ok(hid) => hid,
+            Err(source) => {
+                let path = dev.path().to_string_lossy();
+                let error =
+                    crate::driver::open_error(FANTECH_VID, PID_PHANTOM_II_VX6, &path, source);
+                crate::driver::keep_failure(&mut failure, error);
+                continue;
+            }
+        };
         return Ok(Some(Vx6Driver {
             hid,
             path: dev.path().to_string_lossy().into_owned(),
@@ -171,7 +177,7 @@ pub fn try_open(
             _hw_lock: hw_lock,
         }));
     }
-    Ok(None)
+    failure.map_or(Ok(None), Err)
 }
 
 // ============================================================================================
@@ -564,7 +570,7 @@ impl Vx6Driver {
             return;
         }
         self.backed_up = true;
-        let Some(dir) = dirs_config() else { return };
+        let dir = crate::profiles::default_config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let initial = dir.join("vx6-backup-initial.bin");
         if !initial.exists() {
@@ -618,7 +624,7 @@ impl Vx6Driver {
 
 /// `(initial, last)` backup files written before the first / every session's first write.
 pub fn backup_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let dir = dirs_config()?;
+    let dir = crate::profiles::default_config_dir();
     Some((dir.join("vx6-backup-initial.bin"), dir.join("vx6-backup-last.bin")))
 }
 
@@ -632,13 +638,6 @@ pub fn validate_dump(data: &[u8]) -> Result<Vx6Memory> {
         ));
     }
     Ok(mem)
-}
-
-fn dirs_config() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
-    Some(base.join("mousectl"))
 }
 
 impl MouseDriver for Vx6Driver {
@@ -764,6 +763,7 @@ impl MouseDriver for Vx6Driver {
                 brightness: mem.brightness_level(),
                 color_mask: mem.led_color_mask(),
             }),
+            power: None,
         })
     }
 

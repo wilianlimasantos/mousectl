@@ -1,3 +1,4 @@
+use crate::cache;
 use crate::driver::hidpp::profile::{macro_encoded_len, three_zone_primary_color};
 use crate::driver::{
     self, default_g203_buttons, default_g203_g_shift_buttons, format_key_combo, hid_key_name,
@@ -6,8 +7,16 @@ use crate::driver::{
     OnboardSlotInfo, RgbColor, SpecialFunction, HID_KEY_TABLE,
 };
 use crate::profiles::{self, SavedProfile};
+use crate::driver::attack_shark_x11::Battery;
+use crate::driver::attack_shark_x11 as x11;
+use crate::driver::PowerSettings;
+use crate::driver::attack_shark_x11_buttons::{
+    parse_action, vendor_action_names, vendor_label, ButtonMap, Repeat,
+};
 use crate::ui::art::{self, ButtonPaint, MouseModel};
 use crate::ui::led_sim::{self, hsv_to_color32, LedFrame};
+use crate::ui::theme;
+use crate::worker::HidWorker;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2,
     Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
@@ -18,17 +27,23 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// DPI slots the UI can hold (G203 uses 5, Fantech VX6 uses 6; see `DriverCaps::dpi_stage_count`).
-const MAX_DPI_SLOTS: usize = 6;
-const DEFAULT_SLOT_DPIS: [u16; MAX_DPI_SLOTS] = [400, 800, 1600, 3200, 6400, 1200];
+/// How often the X11 battery level is refreshed (the mouse reports it on its own).
+const BATTERY_EVERY: Duration = Duration::from_secs(60);
+
+/// DPI slots the UI can hold (G203 uses 5, Fantech VX6 6, Attack Shark X11 8; see `DriverCaps::dpi_stage_count`).
+const MAX_DPI_SLOTS: usize = 8;
+const DEFAULT_SLOT_DPIS: [u16; MAX_DPI_SLOTS] =
+    [400, 800, 1600, 3200, 6400, 1200, 2400, 5000];
 /// Indicator colour of each DPI stage (drawing ring, row dot, badge).
-const STAGE_COLORS: [Color32; 6] = [
-    Color32::from_rgb(0, 212, 255),
-    Color32::from_rgb(34, 197, 94),
-    Color32::from_rgb(250, 204, 21),
-    Color32::from_rgb(251, 146, 60),
-    Color32::from_rgb(244, 114, 182),
-    Color32::from_rgb(129, 140, 248),
+const STAGE_COLORS: [Color32; MAX_DPI_SLOTS] = [
+    theme::ACCENT,
+    theme::GREEN,
+    theme::YELLOW,
+    Color32::from_rgb(0xff, 0x9e, 0x64),
+    theme::RED,
+    theme::PURPLE,
+    Color32::from_rgb(0x7d, 0xcf, 0xff),
+    Color32::from_rgb(0x73, 0xda, 0xca),
 ];
 /// How often the sidebar re-scans USB so a second mouse shows up without pressing "Recarregar".
 const MOUSE_SCAN_EVERY: Duration = Duration::from_secs(3);
@@ -50,32 +65,39 @@ fn native_mode_label(name: &str) -> &'static str {
         "water" => "Ondas",
         "enraptured" => "Enraptured",
         "button-response" => "Resposta ao clique",
+        "static" => "Fixo",
+        "breathing" => "Respiração",
+        "color-breathing" => "Respiração colorida",
+        "static-dpi" => "Fixo (DPI)",
+        "breathing-dpi" => "Respiração (DPI)",
         _ => "Outro",
     }
 }
 
-/// Vendor-native LED type that switches the LEDs off ("Mute").
-const NATIVE_MODE_OFF: u8 = 13;
+/// Whether a vendor-native LED type switches the LEDs off (its number differs per mouse).
+fn is_off_mode(caps: &DriverCaps, value: u8) -> bool {
+    caps.native_led_modes()
+        .iter()
+        .any(|&(name, v)| v == value && name == "off")
+}
 
-// Logitech G HUB-inspired refined dark palette
-const COLOR_BG: Color32 = Color32::from_rgb(10, 13, 18);
-const COLOR_SIDEBAR: Color32 = Color32::from_rgb(14, 18, 26);
-const COLOR_HERO_BG: Color32 = Color32::from_rgb(12, 16, 23);
-const COLOR_CARD: Color32 = Color32::from_rgb(19, 24, 34);
-const COLOR_CARD_INNER: Color32 = Color32::from_rgb(26, 33, 46);
-const COLOR_BORDER: Color32 = Color32::from_rgb(38, 48, 66);
-const COLOR_ACCENT: Color32 = Color32::from_rgb(0, 212, 255);
-const COLOR_ACCENT_DIM: Color32 = Color32::from_rgb(14, 52, 70);
-const COLOR_GSHIFT: Color32 = Color32::from_rgb(168, 85, 247);
-const COLOR_GSHIFT_DIM: Color32 = Color32::from_rgb(52, 28, 78);
-const COLOR_TEXT: Color32 = Color32::from_rgb(241, 245, 249);
-const COLOR_MUTED: Color32 = Color32::from_rgb(144, 160, 182);
-const COLOR_SUCCESS: Color32 = Color32::from_rgb(34, 197, 94);
-const COLOR_SUCCESS_BG: Color32 = Color32::from_rgb(16, 40, 28);
-const COLOR_ERROR: Color32 = Color32::from_rgb(248, 113, 113);
-const COLOR_ERROR_BG: Color32 = Color32::from_rgb(46, 18, 22);
-const COLOR_WARN: Color32 = Color32::from_rgb(250, 204, 21);
-
+const COLOR_BG: Color32 = theme::BASE;
+const COLOR_SIDEBAR: Color32 = theme::CRUST;
+const COLOR_HERO_BG: Color32 = theme::CRUST;
+const COLOR_CARD: Color32 = theme::CARD;
+const COLOR_CARD_INNER: Color32 = theme::INSET;
+const COLOR_BORDER: Color32 = theme::BORDER;
+const COLOR_ACCENT: Color32 = theme::ACCENT;
+const COLOR_ACCENT_DIM: Color32 = theme::ACCENT_DIM;
+const COLOR_GSHIFT: Color32 = theme::PURPLE;
+const COLOR_GSHIFT_DIM: Color32 = theme::PURPLE_DIM;
+const COLOR_TEXT: Color32 = theme::TEXT;
+const COLOR_MUTED: Color32 = theme::MUTED;
+const COLOR_SUCCESS: Color32 = theme::GREEN;
+const COLOR_SUCCESS_BG: Color32 = theme::GREEN_DIM;
+const COLOR_ERROR: Color32 = theme::RED;
+const COLOR_WARN: Color32 = theme::YELLOW;
+const COLOR_WARN_BG: Color32 = theme::YELLOW_DIM;
 const BUTTON_NAMES: [&str; 6] = [
     "Botão Esquerdo (Left)",
     "Botão Direito (Right)",
@@ -141,6 +163,8 @@ impl NavSection {
             Self::Assignments => format!("{} botões", caps.button_count),
             Self::Lighting if caps.supports_native_lighting() => "Efeitos nativos & brilho".into(),
             Self::Lighting => "Efeitos, 3 Zonas & Inativo".into(),
+            // Mice with native LED modes have no Flash profile slots.
+            Self::MemoryProfiles if caps.supports_native_lighting() => "Perfis TOML".into(),
             Self::MemoryProfiles => "Slots Flash & TOML".into(),
         }
     }
@@ -249,6 +273,7 @@ impl ActionCategoryUi {
             ButtonAction::Media(_) => Self::Media,
             ButtonAction::Special(_) => Self::Special,
             ButtonAction::Macro(_) => Self::Macro,
+            ButtonAction::Raw(b) if vendor_label(*b).is_some() => Self::Special,
             ButtonAction::Disabled | ButtonAction::Raw(_) => Self::Disabled,
         }
     }
@@ -282,6 +307,7 @@ enum WorkerResult {
         info: Result<DeviceInfo, String>,
     },
     LiveRgbApplied(Result<(), String>),
+    Battery(Option<Battery>),
     MiceScanned(Vec<DetectedMouse>),
     /// Result of a raw memory backup / restore (VX6): user message + refreshed device info.
     MemoryOp {
@@ -297,10 +323,10 @@ enum WorkerResult {
 pub fn run_gui(filter_vid: Option<u16>, filter_pid: Option<u16>) -> crate::error::Result<()> {
     let icon = build_app_icon();
     let viewport = egui::ViewportBuilder::default()
-        .with_title("mousectl — G HUB Style Onboard Manager")
+        .with_title("mousectl")
         .with_app_id("mousectl")
         .with_inner_size([1260.0, 780.0])
-        .with_min_inner_size([1000.0, 660.0])
+        .with_min_inner_size([1080.0, 660.0])
         .with_icon(Arc::new(icon));
 
     let options = eframe::NativeOptions {
@@ -312,53 +338,11 @@ pub fn run_gui(filter_vid: Option<u16>, filter_pid: Option<u16>) -> crate::error
         "mousectl",
         options,
         Box::new(move |cc| {
-            configure_theme(&cc.egui_ctx);
-            Ok(Box::new(MouseCtlApp::new(cc, filter_vid, filter_pid)))
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(MouseCtlApp::new(&cc.egui_ctx, filter_vid, filter_pid)))
         }),
     )
     .map_err(|e| crate::error::MouseError::Protocol(format!("Failed to start GUI: {e}")))
-}
-
-fn configure_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = COLOR_BG;
-    visuals.window_fill = COLOR_CARD;
-    visuals.extreme_bg_color = Color32::from_rgb(8, 10, 15);
-    visuals.faint_bg_color = COLOR_CARD_INNER;
-    visuals.selection.bg_fill = COLOR_ACCENT_DIM;
-    visuals.selection.stroke = Stroke::new(1.5_f32, COLOR_ACCENT);
-
-    visuals.widgets.noninteractive.bg_fill = COLOR_CARD;
-    visuals.widgets.noninteractive.weak_bg_fill = COLOR_CARD_INNER;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, COLOR_BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(10);
-
-    visuals.widgets.inactive.bg_fill = COLOR_CARD_INNER;
-    visuals.widgets.inactive.weak_bg_fill = COLOR_CARD_INNER;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, COLOR_BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 45, 62);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 45, 62);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, COLOR_ACCENT);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-
-    visuals.widgets.active.bg_fill = COLOR_ACCENT_DIM;
-    visuals.widgets.active.weak_bg_fill = COLOR_ACCENT_DIM;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, COLOR_ACCENT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
-
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-    style.spacing.button_padding = Vec2::new(12.0, 7.0);
-    style.spacing.slider_width = 160.0;
-    ctx.set_style(style);
 }
 
 fn build_app_icon() -> egui::IconData {
@@ -377,23 +361,23 @@ fn build_app_icon() -> egui::IconData {
             let idx = (y * SIZE + x) * 4;
 
             if dist <= 15.0 {
-                let mut col = [14u8, 18, 26, 255];
+                let mut col = [22u8, 22, 30, 255];
                 if dist >= 13.6 {
-                    col = [0, 212, 255, 255];
+                    col = [122, 162, 247, 255];
                 }
                 let mx = dx / 6.2;
                 let my = (dy - 0.5) / 9.2;
                 let body = mx * mx + my * my;
                 if body <= 1.0 {
-                    col = [34, 42, 56, 255];
+                    col = [36, 40, 59, 255];
                     if fy < 14.0 && dx.abs() <= 0.7 {
-                        col = [14, 18, 26, 255];
+                        col = [22, 22, 30, 255];
                     }
                     if dx.abs() <= 1.2 && (8.5..=13.0).contains(&fy) {
-                        col = [0, 212, 255, 255];
+                        col = [122, 162, 247, 255];
                     }
                     if dy > 2.5 && (0.64..=0.92).contains(&body) {
-                        col = [0, 225, 255, 255];
+                        col = [122, 162, 247, 255];
                     }
                 }
                 rgba[idx..idx + 4].copy_from_slice(&col);
@@ -422,6 +406,8 @@ struct MouseCtlApp {
     filter_vid: Option<u16>,
     filter_pid: Option<u16>,
     detected_mice: Vec<DetectedMouse>,
+    /// `/dev/hidraw*` node the last failed load was refused access to (udev rule missing).
+    no_access: Option<String>,
     selected_vid_pid: Option<(u16, u16)>,
     device_info: Option<DeviceInfo>,
 
@@ -466,6 +452,15 @@ struct MouseCtlApp {
     last_mouse_scan: Instant,
     mouse_scan_running: bool,
 
+    // Attack Shark X11: cached button map (macro repeat lives here), timers and battery
+    x11_map: ButtonMap,
+    x11_map_loaded: ButtonMap,
+    x11_confirm_reset: bool,
+    power: PowerSettings,
+    battery: Option<Battery>,
+    battery_polled: Option<Instant>,
+    battery_running: bool,
+
     // Cross-panel hover feedback (settings panel -> mouse drawing), consumed every frame
     list_hover_button: Option<usize>,
     hover_dpi_slot: Option<usize>,
@@ -486,18 +481,42 @@ struct MouseCtlApp {
     is_previewing_rgb: bool,
     live_preview: Option<LivePreviewSession>,
     has_unsaved_changes: bool,
+    /// Ctrl+S was pressed; applied once the widgets have taken in what was being typed.
+    apply_requested: bool,
+    /// Some widget had keyboard focus in the last frame, so Esc belongs to it.
+    had_focus: bool,
+    /// A button was clicked on the drawing: when (egui time), and whether to scroll to it.
+    button_flash: Option<f64>,
+    scroll_to_button: bool,
     busy_label: Option<String>,
     status: StatusBanner,
+    /// The thread that does all HID I/O.
+    hid: HidWorker,
+    /// Preview streamers told to stop; the next job waits for them before touching the mouse.
+    preview_stopping: Vec<std::thread::JoinHandle<()>>,
+    /// The state on screen comes from the cache and the mouse has not confirmed it.
+    stale: bool,
+    /// The queued job writes to the mouse.
+    writing: bool,
+    /// Where the last-known state of each mouse is kept.
+    cache_dir: PathBuf,
     tx: Sender<WorkerResult>,
     rx: Receiver<WorkerResult>,
 }
 
 impl MouseCtlApp {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        filter_vid: Option<u16>,
-        filter_pid: Option<u16>,
-    ) -> Self {
+    /// The window opens on the cached state while the mouse is read in the background.
+    fn new(ctx: &egui::Context, filter_vid: Option<u16>, filter_pid: Option<u16>) -> Self {
+        let mut app = Self::build(filter_vid, filter_pid);
+        let filter = filter_vid.zip(filter_pid);
+        if filter.is_some() || (filter_vid.is_none() && filter_pid.is_none()) {
+            app.restore_cache(filter);
+        }
+        app.spawn_refresh(ctx);
+        app
+    }
+
+    fn build(filter_vid: Option<u16>, filter_pid: Option<u16>) -> Self {
         let (tx, rx) = mpsc::channel();
         let saved_profiles = profiles::load_default_profiles().unwrap_or_default();
         let default_export = profiles::default_profiles_path()
@@ -507,10 +526,11 @@ impl MouseCtlApp {
             .display()
             .to_string();
 
-        let mut app = Self {
+        Self {
             filter_vid,
             filter_pid,
             detected_mice: Vec::new(),
+            no_access: None,
             selected_vid_pid: filter_vid.zip(filter_pid),
             device_info: None,
             section: NavSection::Performance,
@@ -552,6 +572,13 @@ impl MouseCtlApp {
             native_color_mask: 0x7F,
             last_mouse_scan: Instant::now(),
             mouse_scan_running: false,
+            x11_map: ButtonMap::factory(),
+            x11_map_loaded: ButtonMap::factory(),
+            x11_confirm_reset: false,
+            power: PowerSettings::default(),
+            battery: None,
+            battery_polled: None,
+            battery_running: false,
             list_hover_button: None,
             hover_dpi_slot: None,
             pending_restore: None,
@@ -568,13 +595,55 @@ impl MouseCtlApp {
             is_previewing_rgb: false,
             live_preview: None,
             has_unsaved_changes: false,
+            apply_requested: false,
+            had_focus: false,
+            button_flash: None,
+            scroll_to_button: false,
             busy_label: None,
             status: StatusBanner::Info("Procurando mouse conectado...".into()),
+            hid: HidWorker::new(),
+            preview_stopping: Vec::new(),
+            stale: false,
+            writing: false,
+            cache_dir: profiles::default_config_dir(),
             tx,
             rx,
+        }
+    }
+
+    /// Show the last state read from `key` (or from the last mouse used) without any HID traffic.
+    fn restore_cache(&mut self, key: Option<(u16, u16)>) -> bool {
+        let Some(cached) = cache::load(&self.cache_dir, key) else {
+            return false;
         };
-        app.spawn_refresh(&cc.egui_ctx);
-        app
+        self.selected_vid_pid = Some((cached.info.vendor_id, cached.info.product_id));
+        self.sync_from_device_info(&cached.info);
+        self.battery = cached.battery;
+        self.device_info = Some(cached.info);
+        self.stale = true;
+        true
+    }
+
+    fn save_cache(&self) {
+        if let Some(info) = &self.device_info {
+            cache::save(&self.cache_dir, info, self.committed_lighting(), self.battery);
+        }
+    }
+
+    /// The mouse on screen has been read and nothing is in flight.
+    fn ready(&self) -> bool {
+        self.device_info.is_some() && !self.stale && self.busy_label.is_none()
+    }
+
+    /// Queue work on the HID thread.
+    fn run_hid(&mut self, job: impl FnOnce() + Send + 'static) {
+        let stopping = std::mem::take(&mut self.preview_stopping);
+        self.hid.run(move || {
+            for preview in stopping {
+                let _ = preview.join();
+            }
+            job();
+        });
     }
 
     /// Capabilities of the mouse currently selected (Logitech G203 until a mouse is read).
@@ -586,12 +655,30 @@ impl MouseCtlApp {
         self.caps().dpi_stage_count.clamp(1, MAX_DPI_SLOTS)
     }
 
+    /// First read in progress and nothing cached to show.
+    fn loading(&self) -> bool {
+        self.device_info.is_none() && self.busy_label.is_some()
+    }
+
+    fn is_x11(&self) -> bool {
+        self.device_info
+            .as_ref()
+            .is_some_and(|i| i.driver == driver::attack_shark_x11::DRIVER_NAME)
+    }
+
+    fn native_off(&self) -> bool {
+        is_off_mode(&self.caps(), self.native_mode)
+    }
+
     fn is_native_led(&self) -> bool {
         self.caps().supports_native_lighting()
     }
 
     /// Snap a DPI to a value the selected mouse's sensor table can express.
     fn snap_dpi(&self, dpi: u16) -> u16 {
+        if self.is_x11() {
+            return driver::attack_shark_x11::snap_dpi(dpi);
+        }
         let is_vx6 = self
             .device_info
             .as_ref()
@@ -613,11 +700,22 @@ impl MouseCtlApp {
     }
 
     fn build_native_lighting(&self) -> NativeLighting {
+        let x11 = self.is_x11();
+        // The X11 only has a user brightness in its two static modes and no colour mask.
+        let brightness = !x11 || matches!(self.native_mode_name(), "static" | "static-dpi");
         NativeLighting {
-            mode: Some(self.native_mode.to_string()),
-            speed: Some(self.native_speed),
-            brightness: Some(self.native_brightness),
-            color_mask: Some(self.native_color_mask),
+            mode: Some(self.native_mode_name().to_string()),
+            speed: Some(if x11 {
+                self.native_speed.clamp(1, self.caps().native_speed_max)
+            } else {
+                self.native_speed
+            }),
+            brightness: brightness.then_some(if x11 {
+                self.native_brightness.clamp(1, self.caps().native_brightness_max)
+            } else {
+                self.native_brightness
+            }),
+            color_mask: (!x11).then_some(self.native_color_mask),
         }
     }
 
@@ -663,9 +761,8 @@ impl MouseCtlApp {
                 .restore_on_stop
                 .store(restore_onboard, Ordering::Relaxed);
             session.stop.store(true, Ordering::Relaxed);
-            if let Some(handle) = session.join.take() {
-                let _ = handle.join();
-            }
+            // Joining here would block the window while the streamer restores the mouse.
+            self.preview_stopping.extend(session.join.take());
         }
         self.is_previewing_rgb = false;
     }
@@ -692,25 +789,39 @@ impl MouseCtlApp {
             return;
         }
         self.stop_live_preview(true);
-        self.busy_label = Some("Lendo memória interna do mouse...".into());
-        self.status = StatusBanner::Info("Conectando e lendo perfil atual do mouse...".into());
+        self.busy_label = Some("Sincronizando...".into());
 
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let target_vid = self.selected_vid_pid.map(|(v, _)| v).or(self.filter_vid);
         let target_pid = self.selected_vid_pid.map(|(_, p)| p).or(self.filter_pid);
 
-        std::thread::spawn(move || {
+        let filtered = self.filter_vid.is_some() || self.filter_pid.is_some();
+
+        self.run_hid(move || {
             let mice = driver::detect_mice().unwrap_or_default();
+            let _ = tx.send(WorkerResult::MiceScanned(mice.clone()));
+            ctx.request_repaint();
+            // A remembered mouse that was unplugged gives way to one that is there.
             let chosen = target_vid
                 .zip(target_pid)
-                .or_else(|| mice.first().map(|m| (m.vendor_id, m.product_id)));
+                .filter(|key| filtered || mice.iter().any(|m| (m.vendor_id, m.product_id) == *key))
+                .or_else(|| {
+                    // Prefer a mouse we are allowed to open.
+                    mice.iter()
+                        .find(|m| !driver::access_denied(&m.path))
+                        .or_else(|| mice.first())
+                        .map(|m| (m.vendor_id, m.product_id))
+                });
             let vid = chosen.map(|(v, _)| v).or(target_vid);
             let pid = chosen.map(|(_, p)| p).or(target_pid);
 
-            let info = driver::open_mouse(vid, pid)
-                .and_then(|mut m| m.info())
-                .map_err(|e| format!("{e}"));
+            let info = if vid.is_none() && mice.is_empty() {
+                Err(crate::error::MouseError::DeviceNotFound)
+            } else {
+                driver::open_mouse(vid, pid).and_then(|mut m| m.info())
+            }
+            .map_err(|e| format!("{e}"));
 
             let _ = tx.send(WorkerResult::Loaded {
                 mice,
@@ -723,7 +834,7 @@ impl MouseCtlApp {
 
     /// Export or restore the VX6 raw memory on a worker thread.
     fn spawn_vx6_memory_op(&mut self, ctx: &egui::Context, op: Vx6MemOp) {
-        if self.busy_label.is_some() {
+        if self.busy_label.is_some() || self.stale {
             return;
         }
         self.stop_live_preview(false);
@@ -735,7 +846,8 @@ impl MouseCtlApp {
         let ctx = ctx.clone();
         let vid = self.selected_vid_pid.map(|(v, _)| v).or(self.filter_vid);
         let pid = self.selected_vid_pid.map(|(_, p)| p).or(self.filter_pid);
-        std::thread::spawn(move || {
+        self.writing = true;
+        self.run_hid(move || {
             let run = || -> Result<(String, Option<DeviceInfo>), String> {
                 let mut m = driver::open_mouse(vid, pid).map_err(|e| format!("{e}"))?;
                 let msg = match &op {
@@ -769,7 +881,7 @@ impl MouseCtlApp {
     }
 
     fn spawn_select_slot(&mut self, ctx: &egui::Context, sector: u16) {
-        if self.busy_label.is_some() {
+        if self.busy_label.is_some() || self.stale {
             return;
         }
         self.stop_live_preview(false);
@@ -779,7 +891,8 @@ impl MouseCtlApp {
         let vid = self.selected_vid_pid.map(|(v, _)| v).or(self.filter_vid);
         let pid = self.selected_vid_pid.map(|(_, p)| p).or(self.filter_pid);
 
-        std::thread::spawn(move || {
+        self.writing = true;
+        self.run_hid(move || {
             let info = driver::open_mouse(vid, pid)
                 .and_then(|mut m| {
                     m.select_profile_slot(sector)?;
@@ -792,7 +905,7 @@ impl MouseCtlApp {
     }
 
     fn spawn_apply_profile(&mut self, ctx: &egui::Context, explicit_sector: Option<u16>) {
-        if self.busy_label.is_some() {
+        if self.busy_label.is_some() || self.stale {
             return;
         }
         let Some(mut config) = self.build_profile_config() else {
@@ -807,26 +920,41 @@ impl MouseCtlApp {
 
         // Release preview HID thread before writing Flash (apply_onboard_profile restores Onboard Mode).
         self.stop_live_preview(false);
-        self.busy_label = Some(if self.is_native_led() {
-            "Gravando DPI, botões e LED na memória interna do mouse...".into()
-        } else {
-            "Gravando perfil, G-Shift e macros na Flash (0x8100)...".into()
-        });
-        self.status = StatusBanner::Info("Gravando na memória interna do mouse...".into());
+        self.busy_label = Some("Gravando no mouse...".into());
 
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let vid = self.selected_vid_pid.map(|(v, _)| v).or(self.filter_vid);
         let pid = self.selected_vid_pid.map(|(_, p)| p).or(self.filter_pid);
         let native = self.is_native_led().then(|| self.build_native_lighting());
+        // X11: the button map (with macro repeat) and the timers are written only when changed.
+        let mut x11_map = None;
+        let mut power = None;
+        if self.is_x11() {
+            config.buttons = None;
+            let mut map = self.x11_map.clone();
+            for (slot, action) in map.actions.iter_mut().zip(&self.buttons) {
+                *slot = action.clone();
+            }
+            x11_map = (map != self.x11_map_loaded).then_some(map);
+            power = (self.device_info.as_ref().and_then(|i| i.power) != Some(self.power))
+                .then_some(self.power);
+        }
 
-        std::thread::spawn(move || {
+        self.writing = true;
+        self.run_hid(move || {
             let applied_lighting = config.lighting;
             let result = driver::open_mouse(vid, pid)
                 .and_then(|mut m| {
                     m.apply_onboard_profile(&config)?;
                     if let Some(nl) = &native {
                         m.set_native_lighting(nl)?;
+                    }
+                    if let Some(map) = &x11_map {
+                        m.set_button_map(map)?;
+                    }
+                    if let Some(p) = &power {
+                        m.set_power(p)?;
                     }
                     // `last_profile.toml` is the Logitech restore snapshot (0x8100/0x8081); other
                     // vendors keep their configuration in the mouse's own memory.
@@ -847,7 +975,7 @@ impl MouseCtlApp {
     }
 
     fn spawn_preview_rgb(&mut self, ctx: &egui::Context) {
-        if self.busy_label.is_some() {
+        if self.busy_label.is_some() || self.stale {
             return;
         }
         let effect = self.build_lighting_effect();
@@ -861,7 +989,7 @@ impl MouseCtlApp {
             return;
         }
 
-        self.busy_label = Some("Iniciando pré-visualização ao vivo via 0x8081...".into());
+        self.busy_label = Some("Iniciando prévia...".into());
 
         let shared_effect = Arc::new(Mutex::new(effect));
         let stop = Arc::new(AtomicBool::new(false));
@@ -878,7 +1006,11 @@ impl MouseCtlApp {
         let pid = self.selected_vid_pid.map(|(_, p)| p).or(self.filter_pid);
         let committed = self.committed_lighting();
 
+        let stopping = std::mem::take(&mut self.preview_stopping);
         let join = std::thread::spawn(move || {
+            for preview in stopping {
+                let _ = preview.join();
+            }
             let mut mouse = match driver::open_mouse(vid, pid) {
                 Ok(m) => m,
                 Err(e) => {
@@ -964,7 +1096,7 @@ impl MouseCtlApp {
     }
 
     fn spawn_restore_onboard(&mut self, ctx: &egui::Context) {
-        if self.busy_label.is_some() {
+        if self.busy_label.is_some() || self.stale {
             return;
         }
         // Stop streamer & restore Onboard Mode cleanly on its open handle, then refresh info.
@@ -977,7 +1109,8 @@ impl MouseCtlApp {
         let vid = self.selected_vid_pid.map(|(v, _)| v).or(self.filter_vid);
         let pid = self.selected_vid_pid.map(|(_, p)| p).or(self.filter_pid);
 
-        std::thread::spawn(move || {
+        self.writing = true;
+        self.run_hid(move || {
             let result = driver::open_mouse(vid, pid)
                 .and_then(|mut m| {
                     m.finish_preview(committed)?;
@@ -993,7 +1126,7 @@ impl MouseCtlApp {
     }
 
     fn spawn_toggle_mode(&mut self, ctx: &egui::Context, onboard: bool) {
-        if self.busy_label.is_some() {
+        if self.busy_label.is_some() || self.stale {
             return;
         }
         let committed = self.committed_lighting();
@@ -1009,7 +1142,8 @@ impl MouseCtlApp {
         let vid = self.selected_vid_pid.map(|(v, _)| v).or(self.filter_vid);
         let pid = self.selected_vid_pid.map(|(_, p)| p).or(self.filter_pid);
 
-        std::thread::spawn(move || {
+        self.writing = true;
+        self.run_hid(move || {
             let result = driver::open_mouse(vid, pid)
                 .and_then(|mut m| {
                     if onboard {
@@ -1043,12 +1177,22 @@ impl MouseCtlApp {
         if !info.caps.supports_three_zone() && self.rgb_mode == RgbModeUi::ThreeZone {
             self.rgb_mode = RgbModeUi::Fixed;
         }
+        if info.driver == driver::attack_shark_x11::DRIVER_NAME {
+            match ButtonMap::load(&ButtonMap::cache_path()) {
+                Ok(map) => {
+                    self.x11_map = map.unwrap_or_else(ButtonMap::factory);
+                    self.x11_map_loaded = self.x11_map.clone();
+                }
+                Err(e) => self.status = StatusBanner::Error(e.to_string()),
+            }
+            self.power = info.power.unwrap_or_default();
+        }
         if let Some(n) = info.native_led {
             self.native_mode = n.mode;
             self.native_speed = n.speed;
             self.native_brightness = n.brightness;
             self.native_color_mask = n.color_mask;
-            self.rgb_mode = if n.mode == NATIVE_MODE_OFF {
+            self.rgb_mode = if is_off_mode(&info.caps, n.mode) {
                 RgbModeUi::Off
             } else {
                 RgbModeUi::Cycle
@@ -1322,11 +1466,16 @@ impl MouseCtlApp {
             polling_rate_hz: self.polling_rate_hz,
             lighting: if caps.supports_native_lighting() {
                 // Native-LED mice take their effect from `NativeLighting`; only "off" is generic.
-                if self.native_mode == NATIVE_MODE_OFF {
+                if self.native_off() {
                     LightingEffect::Off
                 } else {
+                    let c = self.rgb_color;
                     LightingEffect::Fixed {
-                        color: RgbColor::new(255, 255, 255),
+                        color: if self.is_x11() {
+                            RgbColor::new(c.r(), c.g(), c.b())
+                        } else {
+                            RgbColor::new(255, 255, 255)
+                        },
                     }
                 }
             } else {
@@ -1347,7 +1496,9 @@ impl MouseCtlApp {
     }
 
     fn art_model(&self) -> MouseModel {
-        if self.is_native_led() {
+        if self.is_x11() {
+            MouseModel::AttackSharkX11
+        } else if self.is_native_led() {
             MouseModel::FantechVx6
         } else {
             MouseModel::LogitechG203
@@ -1373,7 +1524,17 @@ impl MouseCtlApp {
     fn compute_led_frame(&self, ctx: &egui::Context) -> LedFrame {
         let t = self.sim_time(ctx);
         let animated;
-        let frame = if self.is_native_led() {
+        let frame = if self.is_x11() {
+            let mode = self.native_mode_name();
+            animated = !matches!(mode, "off" | "static" | "static-dpi");
+            led_sim::x11_frame(
+                mode,
+                self.rgb_color,
+                self.native_speed,
+                self.native_brightness,
+                t,
+            )
+        } else if self.is_native_led() {
             let mode = self.native_mode_name();
             animated = led_sim::vx6_is_animated(mode);
             led_sim::vx6_frame(
@@ -1396,14 +1557,29 @@ impl MouseCtlApp {
 
     fn poll_worker(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
+            if let WorkerResult::Battery(level) = msg {
+                self.battery_running = false;
+                if level.is_some() {
+                    self.battery = level;
+                    if !self.stale {
+                        self.save_cache();
+                    }
+                }
+                continue;
+            }
             if let WorkerResult::MiceScanned(mice) = msg {
                 // Background USB scan: not a user operation, so it must not clear the spinner.
                 self.mouse_scan_running = false;
                 self.last_mouse_scan = Instant::now();
+                if self.selected_vid_pid.is_none() && self.busy_label.is_some() {
+                    self.selected_vid_pid = mice.first().map(|m| (m.vendor_id, m.product_id));
+                }
                 self.detected_mice = mice;
                 continue;
             }
             self.busy_label = None;
+            self.writing = false;
+            let mut fresh = false;
             match msg {
                 WorkerResult::Loaded {
                     mice,
@@ -1413,6 +1589,13 @@ impl MouseCtlApp {
                     self.detected_mice = mice;
                     self.selected_vid_pid = selected_vid_pid;
                     self.is_previewing_rgb = false;
+                    self.no_access = info.as_ref().err().and_then(|_| {
+                        self.detected_mice
+                            .iter()
+                            .filter(|m| Some((m.vendor_id, m.product_id)) == selected_vid_pid)
+                            .find(|m| driver::access_denied(&m.path))
+                            .map(|m| m.path.clone())
+                    });
                     match info {
                         Ok(dev_info) => {
                             self.sync_from_device_info(&dev_info);
@@ -1445,30 +1628,30 @@ impl MouseCtlApp {
                                     }
                                 }
                             }
-                            let sec_str = dev_info
-                                .active_profile_sector
-                                .map(|s| format!("{s:#06x}"))
-                                .unwrap_or_else(|| "N/D".into());
-                            self.status = if dev_info.driver == "fantech-vx6" {
-                                StatusBanner::Success(format!(
-                                    "Conectado a {} (memória interna lida: {} estágios de DPI, {} botões e LED nativo).",
-                                    dev_info.product_name,
-                                    dev_info.caps.dpi_stage_count,
-                                    dev_info.caps.button_count
-                                ))
-                            } else {
-                                StatusBanner::Success(format!(
-                                    "Conectado a {} (setor {}, {} botões + G-Shift carregados).",
-                                    dev_info.product_name, sec_str, dev_info.button_count
-                                ))
-                            };
+                            self.status = StatusBanner::Success("Sincronizado com o mouse".into());
                             self.device_info = Some(dev_info);
+                            self.stale = false;
+                            fresh = true;
                         }
                         Err(err) => {
-                            self.device_info = None;
-                            self.status = StatusBanner::Error(format!(
-                                "Falha ao abrir mouse: {err} (verifique USB e 99-mousectl.rules)"
-                            ));
+                            // Keep showing the cached state of a mouse that is plugged in but silent.
+                            let shown = self.device_info.as_ref().is_some_and(|i| {
+                                Some((i.vendor_id, i.product_id)) == self.selected_vid_pid
+                                    && self.detected_mice.iter().any(|m| {
+                                        (m.vendor_id, m.product_id) == (i.vendor_id, i.product_id)
+                                    })
+                            });
+                            self.stale = shown;
+                            if !shown {
+                                self.device_info = None;
+                            }
+                            self.status = StatusBanner::Error(if self.no_access.is_some() {
+                                "Sem permissão para acessar o mouse (regra udev ausente)".into()
+                            } else if shown {
+                                format!("Mouse sem resposta: {err}")
+                            } else {
+                                format!("Falha ao abrir mouse: {err} (verifique USB e 70-mousectl.rules)")
+                            });
                         }
                     }
                 }
@@ -1479,10 +1662,10 @@ impl MouseCtlApp {
                     Ok(dev_info) => {
                         self.is_previewing_rgb = false;
                         self.sync_from_device_info(&dev_info);
-                        let sec_str = dev_info
+                        let slot = dev_info
                             .active_profile_sector
-                            .map(|s| format!("{s:#06x}"))
-                            .unwrap_or_else(|| "Flash".into());
+                            .map(|s| format!(" (slot {s})"))
+                            .unwrap_or_default();
                         if let LightingEffect::ThreeZone {
                             left,
                             center,
@@ -1499,14 +1682,14 @@ impl MouseCtlApp {
                             self.rgb_zone_hex =
                                 [left.to_string(), center.to_string(), right.to_string()];
                             self.status = StatusBanner::Success(format!(
-                                "Salvo na Flash {sec_str} (cor principal {fallback} como fallback) + 3 Zonas via 0x8081. Use `mousectl --restore-last` ao reconectar USB."
+                                "Salvo{slot} + 3 zonas (fallback {fallback})"
                             ));
                         } else {
-                            self.status = StatusBanner::Success(format!(
-                                "Salvo e verificado na memória interna (Flash {sec_str}) e modo Onboard restaurado!"
-                            ));
+                            self.status =
+                                StatusBanner::Success(format!("Salvo e verificado no mouse{slot}"));
                         }
                         self.device_info = Some(dev_info);
+                        fresh = true;
                     }
                     Err(err) => {
                         self.status = StatusBanner::Error(format!(
@@ -1518,10 +1701,9 @@ impl MouseCtlApp {
                     Ok(dev_info) => {
                         self.is_previewing_rgb = false;
                         self.sync_from_device_info(&dev_info);
-                        self.status = StatusBanner::Success(format!(
-                            "Slot de memória interna {sector:#06x} ativado e carregado."
-                        ));
+                        self.status = StatusBanner::Success(format!("Slot {sector} ativado"));
                         self.device_info = Some(dev_info);
+                        fresh = true;
                     }
                     Err(err) => {
                         self.status = StatusBanner::Error(format!(
@@ -1529,12 +1711,13 @@ impl MouseCtlApp {
                         ));
                     }
                 },
-                WorkerResult::MiceScanned(_) => {}
+                WorkerResult::MiceScanned(_) | WorkerResult::Battery(_) => {}
                 WorkerResult::MemoryOp { message, info } => {
                     self.pending_restore = None;
                     if let Some(dev_info) = info {
                         self.sync_from_device_info(&dev_info);
                         self.device_info = Some(dev_info);
+                        fresh = true;
                     }
                     self.status = match message {
                         Ok(m) => StatusBanner::Success(m),
@@ -1547,10 +1730,8 @@ impl MouseCtlApp {
                         if let Some(info) = self.device_info.as_mut() {
                             info.onboard_mode = Some(false);
                         }
-                        self.status = StatusBanner::Preview(
-                            "Prévia ao vivo via 0x8081 ativa (~30 FPS) — altere cores/efeitos em tempo real!"
-                                .into(),
-                        );
+                        self.status =
+                            StatusBanner::Preview("ao vivo, sem gravar na Flash".into());
                     }
                     Err(err) => {
                         self.stop_live_preview(false);
@@ -1565,8 +1746,9 @@ impl MouseCtlApp {
                             self.is_previewing_rgb = false;
                         }
                         self.device_info = Some(dev_info);
+                        fresh = true;
                         self.status = StatusBanner::Success(format!(
-                            "Modo de memória alterado para {}.",
+                            "Modo de memória: {}",
                             if onboard { "Onboard" } else { "Host" }
                         ));
                     }
@@ -1576,6 +1758,9 @@ impl MouseCtlApp {
                         ));
                     }
                 },
+            }
+            if fresh {
+                self.save_cache();
             }
         }
     }
@@ -1588,46 +1773,49 @@ impl MouseCtlApp {
         let n = self.detected_mice.len();
         ui.label(
             RichText::new(if n >= 2 {
-                format!("MOUSES CONECTADOS ({n})")
+                format!("Mouses conectados ({n})")
             } else {
-                "MOUSE CONECTADO".to_string()
+                "Mouse conectado".to_string()
             })
-            .size(10.0)
-            .strong()
-            .color(COLOR_ACCENT),
+            .size(11.0)
+            .color(COLOR_MUTED),
         );
-        ui.add_space(4.0);
         let mut newly_selected = None;
-        for (i, m) in self.detected_mice.iter().enumerate() {
+        for m in &self.detected_mice {
             let key = (m.vendor_id, m.product_id);
             let active = self.selected_vid_pid == Some(key);
             let fantech = m.driver_name == "fantech-vx6";
-            let (vendor, name, vcol) = if fantech {
-                ("FANTECH", "Phantom II VX6", FANTECH_RED)
+            let x11 = m.driver_name == driver::attack_shark_x11::DRIVER_NAME;
+            let (name, initial, vcol) = if x11 {
+                ("Attack Shark X11", "X", COLOR_WARN)
+            } else if fantech {
+                ("Phantom II VX6", "F", FANTECH_RED)
             } else {
-                ("LOGITECH", "G203 LIGHTSYNC", COLOR_ACCENT)
+                ("G203 LIGHTSYNC", "G", COLOR_ACCENT)
             };
             let (status, scol) = if active && busy {
-                ("Lendo...", COLOR_WARN)
-            } else if active && self.device_info.is_some() {
+                ("Sincronizando...", COLOR_WARN)
+            } else if active && self.device_info.is_some() && !self.stale {
                 ("Conectado", COLOR_SUCCESS)
-            } else if active {
-                ("Sem resposta", COLOR_ERROR)
             } else {
-                ("Disponível", COLOR_MUTED)
+                ("Sem resposta", COLOR_ERROR)
+            };
+            let battery = self.battery.filter(|_| active && x11);
+            let height = match (active, battery) {
+                (false, _) => 34.0,
+                (true, None) => 52.0,
+                (true, Some(_)) => 76.0,
             };
             let (rect, resp) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click());
-            let serial = if active {
-                self.device_info
-                    .as_ref()
-                    .and_then(|d| d.serial.clone())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" • serial {s}"))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+                ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+            let serial = self
+                .device_info
+                .as_ref()
+                .filter(|_| active)
+                .and_then(|d| d.serial.clone())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" • serial {s}"))
+                .unwrap_or_default();
             let resp = resp.on_hover_text(format!(
                 "{} ({:04x}:{:04x}){serial}{}",
                 m.product_string,
@@ -1638,87 +1826,67 @@ impl MouseCtlApp {
             if resp.clicked() && !active && !busy {
                 newly_selected = Some(key);
             }
-            let hovered = resp.hovered() && !busy;
-            let p = ui.painter().with_clip_rect(rect);
+            let p = ui.painter();
             p.rect(
                 rect,
-                CornerRadius::same(10),
-                if active {
-                    Color32::from_rgb(16, 36, 48)
-                } else if hovered {
-                    Color32::from_rgb(24, 31, 44)
+                CornerRadius::same(theme::CARD_RADIUS),
+                if resp.hovered() && !busy && !active {
+                    theme::HOVER
                 } else {
                     COLOR_CARD
                 },
-                Stroke::new(if active { 1.6_f32 } else { 1.0_f32 }, if active { vcol } else { COLOR_BORDER }),
+                Stroke::new(1.0_f32, if active { COLOR_ACCENT } else { COLOR_BORDER }),
                 StrokeKind::Inside,
             );
-            // manufacturer icon
-            let ic = pos2(rect.left() + 24.0, rect.top() + 24.0);
-            if fantech {
-                let hex: Vec<Pos2> = (0..6)
-                    .map(|k| {
-                        let a = (60.0 * k as f32 - 90.0).to_radians();
-                        pos2(ic.x + a.cos() * 13.0, ic.y + a.sin() * 13.0)
-                    })
-                    .collect();
-                p.add(egui::Shape::convex_polygon(
-                    hex,
-                    vcol.gamma_multiply(0.22),
-                    Stroke::new(1.5_f32, vcol),
-                ));
-                p.text(ic, Align2::CENTER_CENTER, "F", FontId::proportional(14.0), vcol);
-            } else {
-                let r = Rect::from_center_size(ic, vec2(26.0, 26.0));
-                p.rect(
-                    r,
-                    CornerRadius::same(7),
-                    vcol.gamma_multiply(0.2),
-                    Stroke::new(1.5_f32, vcol),
-                    StrokeKind::Inside,
+            let (icon_y, icon_size) = if active { (26.0, 28.0) } else { (17.0, 22.0) };
+            let icon = Rect::from_center_size(
+                pos2(rect.left() + 24.0, rect.top() + icon_y),
+                Vec2::splat(icon_size),
+            );
+            p.rect_filled(icon, CornerRadius::same(theme::RADIUS), vcol.gamma_multiply(0.18));
+            p.text(icon.center(), Align2::CENTER_CENTER, initial, FontId::proportional(14.0), vcol);
+            let x = rect.left() + 46.0;
+            if !active {
+                p.text(
+                    pos2(x, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    name,
+                    FontId::proportional(13.0),
+                    COLOR_MUTED,
                 );
-                p.text(ic, Align2::CENTER_CENTER, "G", FontId::proportional(15.0), vcol);
+                continue;
             }
-            // name + vid:pid
             p.text(
-                pos2(rect.left() + 46.0, rect.top() + 9.0),
+                pos2(x, rect.top() + 9.0),
                 Align2::LEFT_TOP,
                 name,
-                FontId::proportional(12.5),
-                if active { Color32::WHITE } else { COLOR_TEXT },
+                FontId::proportional(13.5),
+                COLOR_TEXT,
             );
+            p.circle_filled(pos2(x + 3.5, rect.top() + 36.0), 3.5, scol);
             p.text(
-                pos2(rect.left() + 46.0, rect.top() + 27.0),
-                Align2::LEFT_TOP,
-                format!("{:04x}:{:04x}", m.vendor_id, m.product_id),
-                FontId::monospace(10.5),
-                COLOR_MUTED,
-            );
-            // bottom row: vendor pill + status
-            let pill = Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 21.0), vec2(62.0, 15.0));
-            p.rect(
-                pill,
-                CornerRadius::same(5),
-                vcol.gamma_multiply(0.22),
-                Stroke::new(1.0_f32, vcol.gamma_multiply(0.7)),
-                StrokeKind::Inside,
-            );
-            p.text(pill.center(), Align2::CENTER_CENTER, vendor, FontId::proportional(9.0), vcol);
-            let sx = pill.right() + 10.0;
-            p.circle_filled(pos2(sx, pill.center().y), 3.6, scol);
-            p.text(
-                pos2(sx + 8.0, pill.center().y),
+                pos2(x + 12.0, rect.top() + 36.0),
                 Align2::LEFT_CENTER,
                 status,
-                FontId::proportional(10.5),
+                FontId::proportional(11.5),
                 scol,
             );
-            if i + 1 < n {
-                ui.add_space(4.0);
+            if let Some(b) = battery {
+                let row = Rect::from_min_max(
+                    pos2(rect.left() + 12.0, rect.bottom() - 25.0),
+                    pos2(rect.right() - 12.0, rect.bottom() - 7.0),
+                );
+                theme::battery(p, row, b.percent, b.charging);
             }
         }
         if let Some(key) = newly_selected {
             self.selected_vid_pid = Some(key);
+            self.battery = None;
+            self.battery_polled = None;
+            if !self.restore_cache(Some(key)) {
+                self.device_info = None;
+                self.stale = false;
+            }
             self.spawn_refresh(ctx);
         }
     }
@@ -1741,8 +1909,8 @@ impl MouseCtlApp {
             p.text(
                 logo_rect.center(),
                 Align2::CENTER_CENTER,
-                "G",
-                FontId::proportional(15.0),
+                "m",
+                FontId::proportional(16.0),
                 COLOR_ACCENT,
             );
 
@@ -1755,9 +1923,9 @@ impl MouseCtlApp {
                         .color(COLOR_TEXT),
                 );
                 ui.label(
-                    RichText::new("ONBOARD STUDIO")
-                        .size(9.5)
-                        .color(COLOR_ACCENT),
+                    RichText::new("memória do mouse")
+                        .size(10.5)
+                        .color(COLOR_MUTED),
                 );
             });
         });
@@ -1767,6 +1935,10 @@ impl MouseCtlApp {
         ui.add_space(8.0);
 
         // Mouse picker: always visible at the top whenever 2+ supported mice are connected.
+        if self.detected_mice.is_empty() && self.busy_label.is_some() {
+            placeholder(ui, 52.0);
+            ui.add_space(8.0);
+        }
         if !self.detected_mice.is_empty() {
             self.draw_mouse_picker(ui, ctx);
             ui.add_space(8.0);
@@ -1790,9 +1962,9 @@ impl MouseCtlApp {
 
             let p = ui.painter();
             let bg = if active {
-                Color32::from_rgb(18, 36, 48)
+                COLOR_CARD
             } else if hovered {
-                Color32::from_rgb(22, 28, 40)
+                theme::INSET
             } else {
                 Color32::TRANSPARENT
             };
@@ -1821,7 +1993,7 @@ impl MouseCtlApp {
                 Align2::LEFT_TOP,
                 nav.title(&nav_caps),
                 FontId::proportional(13.0),
-                if active { Color32::WHITE } else { COLOR_TEXT },
+                if active { COLOR_ACCENT } else { COLOR_TEXT },
             );
             p.text(
                 pos2(rect.left() + 44.0, rect.top() + 26.0),
@@ -1860,13 +2032,15 @@ impl MouseCtlApp {
                     ui.add_space(6.0);
 
                     // Memory mode switch
-                    if let Some(onboard) = self.device_info.as_ref().and_then(|i| i.onboard_mode) {
+                    // The X11 only has onboard mode, so there is nothing to switch.
+                    let mode = self.device_info.as_ref().and_then(|i| i.onboard_mode);
+                    if let Some(onboard) = mode.filter(|_| !self.is_x11()) {
                         let (label, bg, fg) = if self.is_previewing_rgb {
-                            ("Prévia (Host temp.)", Color32::from_rgb(56, 40, 14), COLOR_WARN)
+                            ("Prévia (Host temp.)", COLOR_WARN_BG, COLOR_WARN)
                         } else if onboard {
                             ("Memória: Onboard", COLOR_SUCCESS_BG, COLOR_SUCCESS)
                         } else {
-                            ("Memória: Host", Color32::from_rgb(50, 38, 16), COLOR_WARN)
+                            ("Memória: Host", COLOR_WARN_BG, COLOR_WARN)
                         };
                         let btn = egui::Button::new(
                             RichText::new(label).size(11.5).strong().color(fg),
@@ -1875,7 +2049,7 @@ impl MouseCtlApp {
                         .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.55)))
                         .min_size(vec2(ui.available_width(), 26.0));
                         if ui
-                            .add_enabled(!busy, btn)
+                            .add_enabled(!busy && !self.stale, btn)
                             .on_hover_text(if self.is_previewing_rgb {
                                 "Clique para sair da pré-visualização e voltar ao modo Onboard"
                             } else {
@@ -1893,8 +2067,7 @@ impl MouseCtlApp {
                     }
 
                     // Connection status + serial live in the device card at the top.
-                    if self.device_info.is_some() {
-                    } else {
+                    if self.device_info.is_none() && !busy {
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                             ui.painter().circle_filled(r.center(), 4.0, COLOR_ERROR);
@@ -1915,17 +2088,24 @@ impl MouseCtlApp {
     fn draw_mouse_hero_stage(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, led: &LedFrame) {
         ui.vertical_centered(|ui| {
             // Model header
-            let title = self
-                .device_info
-                .as_ref()
-                .map(|i| i.product_name.as_str())
-                .unwrap_or("Logitech G203 LIGHTSYNC");
-            let title = title.to_string();
+            let title = match &self.device_info {
+                // The dongle only reports a generic product string.
+                Some(_) if self.is_x11() => "Attack Shark X11".to_string(),
+                Some(i) => i.product_name.clone(),
+                None if self.loading() => "Procurando mouse...".to_string(),
+                None => "Nenhum mouse lido".to_string(),
+            };
             ui.add(
                 egui::Label::new(RichText::new(&title).size(16.0).strong().color(COLOR_TEXT))
                     .truncate(),
             )
             .on_hover_text(&title);
+
+            if self.busy_label.is_some() && !self.writing {
+                pill(ui, "Sincronizando...", COLOR_WARN_BG, COLOR_WARN);
+            } else if self.stale {
+                pill(ui, "Último estado salvo", COLOR_WARN_BG, COLOR_WARN);
+            }
 
             // Onboard Flash slot quick switcher
             let slots: Vec<OnboardSlotInfo> = self
@@ -1936,7 +2116,7 @@ impl MouseCtlApp {
             if !slots.is_empty() {
                 ui.add_space(4.0);
                 let mut switch_to: Option<u16> = None;
-                let busy = self.busy_label.is_some();
+                let busy = self.busy_label.is_some() || self.stale;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Slot:").size(11.0).color(COLOR_MUTED));
                     for s in &slots {
@@ -2037,7 +2217,11 @@ impl MouseCtlApp {
 
         // Per-model vector canvas with live LED simulation
         let avail_w = ui.available_width();
-        let canvas_h = (ui.available_height() - 62.0).clamp(380.0, 520.0);
+        let canvas_h = (ui.available_height() - 70.0).clamp(380.0, 520.0);
+        if self.loading() {
+            placeholder(ui, canvas_h);
+            return;
+        }
         let (rect, _) = ui.allocate_exact_size(vec2(avail_w, canvas_h), Sense::hover());
         let lay = art::layout(self.art_model(), rect);
         let time = ctx.input(|i| i.time) as f32;
@@ -2053,10 +2237,18 @@ impl MouseCtlApp {
         for hs in &lay.hotspots {
             let resp = ui.interact(hs.rect, egui::Id::new(("hero_btn_hot", hs.idx)), Sense::click());
             let mut hovered = resp.hovered() || list_hover == Some(hs.idx);
-            if resp.clicked() {
-                self.selected_button = hs.idx;
-                self.section = NavSection::Assignments;
-            }
+            let mut clicked = resp.clicked();
+            let action = self
+                .current_layer_buttons()
+                .get(hs.idx)
+                .map(short_summary)
+                .unwrap_or_else(|| "-".into());
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!(
+                    "B{} • {}: {action}\nClique para configurar",
+                    hs.idx + 1,
+                    BUTTON_NAMES[hs.idx]
+                ));
             if show_callouts {
                 let pr = ui.interact(
                     art::pill_rect(&lay, hs),
@@ -2064,11 +2256,22 @@ impl MouseCtlApp {
                     Sense::click(),
                 );
                 hovered |= pr.hovered();
-                if pr.clicked() {
-                    self.selected_button = hs.idx;
-                }
+                clicked |= pr.clicked();
+                pr.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
-            button_state.push(hovered);
+            if clicked {
+                self.selected_button = hs.idx;
+                self.section = NavSection::Assignments;
+                self.button_flash = Some(ctx.input(|i| i.time));
+                self.scroll_to_button = true;
+            }
+            // Only the X11 drawing fades its highlight in and out.
+            let hover = if self.is_x11() {
+                ctx.animate_bool_with_time(egui::Id::new(("hero_btn_glow", hs.idx)), hovered, 0.12)
+            } else {
+                f32::from(u8::from(hovered))
+            };
+            button_state.push((hovered, hover));
         }
         let zone_edit = self.section == NavSection::Lighting
             && self.rgb_mode == RgbModeUi::ThreeZone
@@ -2100,11 +2303,11 @@ impl MouseCtlApp {
                 );
             }
         }
-        for (hs, hovered) in lay.hotspots.iter().zip(&button_state) {
+        for (hs, &(hovered, hover)) in lay.hotspots.iter().zip(&button_state) {
             let action = self
                 .current_layer_buttons()
                 .get(hs.idx)
-                .map(|a| truncate_label(&a.summary(), 13))
+                .map(short_summary)
                 .unwrap_or_else(|| "-".into());
             art::paint_button(
                 p,
@@ -2112,7 +2315,8 @@ impl MouseCtlApp {
                 hs,
                 &ButtonPaint {
                     selected: show_callouts && self.selected_button == hs.idx,
-                    hovered: *hovered,
+                    hovered,
+                    hover,
                     show_callout: show_callouts,
                     accent: layer_accent,
                     accent_dim,
@@ -2171,7 +2375,7 @@ impl MouseCtlApp {
                 COLOR_TEXT,
             );
             if self.is_native_led() {
-                let off = self.native_mode == NATIVE_MODE_OFF;
+                let off = self.native_off();
                 telemetry_tile(
                     &mut cols[2],
                     "LED",
@@ -2215,22 +2419,12 @@ impl MouseCtlApp {
         section_header(
             ui,
             "Desempenho",
-            if caps.supports_dpi_shift() {
-                "Ajuste os níveis de DPI, o alvo do DPI Shift e a taxa de resposta USB"
-            } else {
-                "Ajuste os estágios de DPI (ciclados pelo botão DPI do mouse) e a taxa de resposta USB"
-            },
+            "Clique na bolinha de um estágio para ativar ou desativar",
         );
 
-        // DPI Card
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Sensibilidade (DPI)")
-                        .size(14.5)
-                        .strong()
-                        .color(COLOR_TEXT),
-                );
+                card_title(ui, "Sensibilidade (DPI)");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if caps.supports_dpi_shift() {
                         badge(
@@ -2256,107 +2450,75 @@ impl MouseCtlApp {
                     );
                 });
             });
-
-            ui.add_space(6.0);
-            self.draw_dpi_scale_bar(ui, dpi_min, dpi_max);
-            ui.add_space(8.0);
-
+            ui.spacing_mut().item_spacing.y = 3.0;
             for i in 0..slot_count {
-                let is_default = self.default_slot == i && self.dpi_slots[i].enabled;
-                let is_shift = caps.supports_dpi_shift()
-                    && self.dpi_shift_slot == i
-                    && self.dpi_slots[i].enabled;
-                let row_bg = if is_default {
-                    Color32::from_rgb(16, 34, 46)
+                let enabled = self.dpi_slots[i].enabled;
+                let is_default = self.default_slot == i && enabled;
+                let is_shift = caps.supports_dpi_shift() && self.dpi_shift_slot == i && enabled;
+                // Only the default and Shift rows are boxed; the others stay flat until hovered.
+                let marked = if is_default {
+                    Some(COLOR_ACCENT)
                 } else if is_shift {
-                    Color32::from_rgb(32, 22, 46)
+                    Some(COLOR_GSHIFT)
                 } else {
-                    COLOR_CARD_INNER
+                    None
                 };
-                let row_border = if is_default {
-                    COLOR_ACCENT.gamma_multiply(0.75)
-                } else if is_shift {
-                    COLOR_GSHIFT.gamma_multiply(0.75)
-                } else {
-                    COLOR_BORDER
-                };
+                let id = ui.id().with(("dpi_row", i));
+                let hot = ui
+                    .data(|d| d.get_temp::<Rect>(id))
+                    .is_some_and(|r| ui.rect_contains_pointer(r));
 
                 let row = Frame::new()
-                    .fill(row_bg)
+                    .fill(if marked.is_some() || hot {
+                        COLOR_CARD_INNER
+                    } else {
+                        Color32::TRANSPARENT
+                    })
                     .stroke(Stroke::new(
-                        if is_default { 1.6_f32 } else { 1.0_f32 },
-                        row_border,
+                        1.0_f32,
+                        marked.map_or(Color32::TRANSPARENT, |c| c.gamma_multiply(0.7)),
                     ))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 6))
+                    .corner_radius(CornerRadius::same(theme::RADIUS))
+                    .inner_margin(Margin::symmetric(8, 1))
                     .show(ui, |ui| {
+                        ui.spacing_mut().interact_size.y = 18.0;
+                        ui.spacing_mut().button_padding.y = 1.0;
+                        if marked.is_none() {
+                            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                        }
                         ui.horizontal(|ui| {
-                            let can_disable = !self.dpi_slots[i].enabled || enabled_count > 1;
-                            let mut enabled = self.dpi_slots[i].enabled;
-                            if ui
-                                .add_enabled(can_disable, egui::Checkbox::without_text(&mut enabled))
-                                .changed()
-                            {
-                                self.dpi_slots[i].enabled = enabled;
-                                self.has_unsaved_changes = true;
-                                if !enabled {
-                                    if let Some(first) =
-                                        self.dpi_slots.iter().position(|s| s.enabled)
-                                    {
-                                        if self.default_slot == i {
-                                            self.default_slot = first;
-                                        }
-                                        if self.dpi_shift_slot == i {
-                                            self.dpi_shift_slot = first;
-                                        }
-                                    }
-                                }
+                            let color = STAGE_COLORS[i % STAGE_COLORS.len()];
+                            if stage_dot(ui, i, color, enabled, !enabled || enabled_count > 1) {
+                                self.toggle_stage(i);
                             }
-
-                            // stage indicator dot (same colour as the ring drawn on the mouse)
-                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            let stage_col = STAGE_COLORS[i % STAGE_COLORS.len()];
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                4.5,
-                                if self.dpi_slots[i].enabled {
-                                    stage_col
-                                } else {
-                                    stage_col.gamma_multiply(0.25)
-                                },
+                            ui.add_sized(
+                                [20.0, 20.0],
+                                egui::Label::new(
+                                    RichText::new(format!("S{}", i + 1))
+                                        .size(12.5)
+                                        .color(if enabled { COLOR_TEXT } else { COLOR_MUTED }),
+                                ),
                             );
-                            ui.label(
-                                RichText::new(format!("S{}", i + 1))
-                                    .strong()
-                                    .color(if self.dpi_slots[i].enabled {
-                                        COLOR_TEXT
-                                    } else {
-                                        COLOR_MUTED
-                                    }),
-                            );
-
                             if ui
                                 .add_enabled(
-                                    self.dpi_slots[i].enabled,
-                                    egui::RadioButton::new(is_default, "Padrão"),
+                                    enabled,
+                                    egui::RadioButton::new(
+                                        is_default,
+                                        RichText::new("Padrão").size(12.0),
+                                    ),
                                 )
                                 .clicked()
                             {
                                 self.default_slot = i;
                                 self.has_unsaved_changes = true;
                             }
-
                             if caps.supports_dpi_shift()
                                 && ui
                                     .add_enabled(
-                                        self.dpi_slots[i].enabled,
+                                        enabled,
                                         egui::RadioButton::new(
                                             is_shift,
-                                            RichText::new("Shift").color(if is_shift {
-                                                COLOR_GSHIFT
-                                            } else {
-                                                COLOR_MUTED
-                                            }),
+                                            RichText::new("Shift").size(12.0),
                                         ),
                                     )
                                     .clicked()
@@ -2365,22 +2527,36 @@ impl MouseCtlApp {
                                 self.has_unsaved_changes = true;
                             }
 
-                            ui.add_enabled_ui(self.dpi_slots[i].enabled, |ui| {
+                            ui.add_enabled_ui(enabled, |ui| {
                                 ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 96.0).max(90.0);
+                                    (ui.available_width() - 94.0).max(60.0);
                                 let slider = egui::Slider::new(
                                     &mut self.dpi_slots[i].dpi,
                                     dpi_min..=dpi_max,
                                 )
+                                // A 50..22000 range needs room for the everyday values.
+                                .logarithmic(dpi_max > 10000)
                                 .step_by(f64::from(caps.dpi_step))
                                 .show_value(false);
                                 let mut touched = ui.add(slider).changed();
 
-                                let drag = egui::DragValue::new(&mut self.dpi_slots[i].dpi)
-                                    .range(dpi_min..=dpi_max)
-                                    .speed(if caps.dpi_step > 50 { 30.0 } else { 10.0 })
-                                    .suffix(" DPI");
-                                touched |= ui.add_sized([84.0, 22.0], drag).changed();
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    // The number is a badge in the stage colour: click to type.
+                                    let badge = &mut ui.visuals_mut().widgets.inactive;
+                                    badge.weak_bg_fill = color.gamma_multiply(0.13);
+                                    badge.bg_stroke = Stroke::NONE;
+                                    let drag = egui::DragValue::new(&mut self.dpi_slots[i].dpi)
+                                        .range(dpi_min..=dpi_max)
+                                        .speed(if caps.dpi_step > 50 { 30.0 } else { 10.0 })
+                                        .suffix(" DPI")
+                                        // Snapping each keystroke would fight the typing.
+                                        .update_while_editing(false)
+                                        .custom_parser(parse_dpi);
+                                    touched |= ui
+                                        .add_sized([82.0, 20.0], drag)
+                                        .on_hover_text("Clique para digitar o valor, Enter confirma")
+                                        .changed();
+                                });
                                 if touched {
                                     // Sensors with a coarse code table only accept exact steps.
                                     self.dpi_slots[i].dpi = self.snap_dpi(self.dpi_slots[i].dpi);
@@ -2389,6 +2565,7 @@ impl MouseCtlApp {
                             });
                         });
                     });
+                ui.data_mut(|d| d.insert_temp(id, row.response.rect));
                 // hovering a row lights its stage ring + badge on the mouse drawing
                 if ui.rect_contains_pointer(row.response.rect) {
                     self.hover_dpi_slot = Some(i);
@@ -2396,9 +2573,8 @@ impl MouseCtlApp {
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // Polling Rate Card (generous spacing, never clipped!)
         let rates: Vec<u16> = self
             .device_info
             .as_ref()
@@ -2407,111 +2583,148 @@ impl MouseCtlApp {
             .unwrap_or_else(|| vec![125, 250, 500, 1000]);
 
         card(ui, |ui| {
+            card_title(ui, "Polling Rate");
             ui.label(
-                RichText::new("Taxa de Atualização USB (Polling Rate)")
-                    .size(14.5)
-                    .strong()
-                    .color(COLOR_TEXT),
-            );
-            ui.label(
-                RichText::new(if caps.supports_native_lighting() {
-                    "Frequência de relatórios enviados pelo mouse ao PC (o VX6 é USB 1.1 low-speed: o efeito real é limitado a ~100 Hz)"
+                RichText::new(if caps.supports_native_lighting() && !self.is_x11() {
+                    "O VX6 é USB 1.1 low-speed: o efeito real é limitado a ~100 Hz"
                 } else {
-                    "Frequência de relatórios enviados pelo mouse ao PC"
+                    "Relatórios por segundo enviados ao computador"
                 })
                 .size(11.5)
                 .color(COLOR_MUTED),
             );
-            ui.add_space(8.0);
+            let options: Vec<(String, String)> = rates
+                .iter()
+                .map(|&hz| {
+                    let ms = 1000.0 / f32::from(hz);
+                    (format!("{hz} Hz"), format!("Um relatório a cada {ms} ms"))
+                })
+                .collect();
+            let selected = rates
+                .iter()
+                .position(|&hz| hz == self.polling_rate_hz)
+                .unwrap_or(usize::MAX);
+            if let Some(i) = theme::segmented(ui, &options, selected) {
+                self.polling_rate_hz = rates[i];
+                self.has_unsaved_changes = true;
+            }
+        });
 
-            ui.columns(rates.len(), |cols| {
-                for (col, &hz) in cols.iter_mut().zip(rates.iter()) {
-                    let selected = self.polling_rate_hz == hz;
-                    let ms = 1000.0 / hz as f32;
-                    let ms_label = if ms.fract().abs() < 0.01 {
-                        format!("{} ms", ms as u32)
-                    } else {
-                        format!("{ms:.1} ms")
-                    };
+        if self.is_x11() {
+            ui.add_space(10.0);
+            self.draw_power_cards(ui);
+        }
+        ui.add_space(8.0);
+    }
 
-                    let fill = if selected {
-                        COLOR_ACCENT_DIM
-                    } else {
-                        COLOR_CARD_INNER
-                    };
-                    let stroke = if selected {
-                        Stroke::new(1.6_f32, COLOR_ACCENT)
-                    } else {
-                        Stroke::new(1.0_f32, COLOR_BORDER)
-                    };
-                    let text_color = if selected { COLOR_ACCENT } else { COLOR_TEXT };
+    fn toggle_stage(&mut self, i: usize) {
+        let enabled = !self.dpi_slots[i].enabled;
+        self.dpi_slots[i].enabled = enabled;
+        self.has_unsaved_changes = true;
+        if enabled {
+            return;
+        }
+        if let Some(first) = self.dpi_slots.iter().position(|s| s.enabled) {
+            if self.default_slot == i {
+                self.default_slot = first;
+            }
+            if self.dpi_shift_slot == i {
+                self.dpi_shift_slot = first;
+            }
+        }
+    }
 
-                    let resp = col.add_sized(
-                        [col.available_width(), 54.0],
-                        egui::Button::new(
-                            RichText::new(format!("{hz} Hz\n{ms_label}"))
-                                .size(13.5)
-                                .strong()
-                                .color(text_color),
-                        )
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(9)),
-                    );
-                    if resp.clicked() && !selected {
-                        self.polling_rate_hz = hz;
-                        self.has_unsaved_changes = true;
+    /// Sensor switches, debounce and sleep timers of the X11.
+    fn draw_power_cards(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        card(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.spacing_mut().button_padding.y = 2.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 20.0;
+                card_title(ui, "Sensor e energia");
+                for (label, hint, value) in [
+                    ("Angle Snap", "Alinha traços quase retos", &mut self.power.angle_snap),
+                    ("Ripple Control", "Suaviza tremidas do sensor", &mut self.power.ripple_control),
+                ] {
+                    if let Some(on) = value {
+                        changed |= theme::switch(ui, on, label).on_hover_text(hint).changed();
                     }
                 }
             });
-        });
+            ui.spacing_mut().slider_width = (ui.available_width() - 200.0).clamp(100.0, 360.0);
+            egui::Grid::new("x11_power")
+                .num_columns(2)
+                .spacing([14.0, 3.0])
+                .show(ui, |ui| {
+                    let mut row = |ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>| {
+                        ui.label(RichText::new(label).color(COLOR_MUTED));
+                        changed |= ui.add(slider).changed();
+                        ui.end_row();
+                    };
+                    if let Some(v) = &mut self.power.debounce_ms {
+                        let s = egui::Slider::new(v, x11::DEBOUNCE_MIN_MS..=x11::DEBOUNCE_MAX_MS)
+                            .step_by(2.0)
+                            .suffix(" ms");
+                        row(ui, "Debounce", s);
+                    }
+                    if let Some(v) = &mut self.power.sleep_half_minutes {
+                        let s = egui::Slider::new(v, 1..=x11::SLEEP_HALF_MINUTES_MAX)
+                            .custom_formatter(|n, _| format!("{:.1} min", n / 2.0))
+                            .custom_parser(|s| {
+                                let s = s.trim().trim_end_matches("min").trim().replace(',', ".");
+                                s.parse::<f64>().ok().map(|m| m * 2.0)
+                            });
+                        row(ui, "Sleep", s);
+                    }
+                    if let Some(v) = &mut self.power.deep_sleep_minutes {
+                        let s = egui::Slider::new(v, 1..=x11::DEEP_SLEEP_MAX).suffix(" min");
+                        row(ui, "Deep Sleep", s);
+                    }
+                });
 
-        ui.add_space(18.0);
+            ui.add_space(4.0);
+            let label = if self.x11_confirm_reset {
+                "Confirmar: apagar DPI, LED, energia e botões"
+            } else {
+                "Restaurar padrão do fabricante"
+            };
+            if ui
+                .add_enabled(self.ready(), egui::Button::new(RichText::new(label).size(12.0)))
+                .clicked()
+            {
+                if self.x11_confirm_reset {
+                    self.start_x11_reset(ui.ctx());
+                }
+                self.x11_confirm_reset = !self.x11_confirm_reset;
+            }
+        });
+        if changed {
+            self.has_unsaved_changes = true;
+        }
     }
 
-    fn draw_dpi_scale_bar(&self, ui: &mut egui::Ui, dpi_min: u16, dpi_max: u16) {
-        let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
-        let p = ui.painter();
-
-        let track = Rect::from_min_max(
-            pos2(rect.left() + 14.0, rect.center().y + 3.0),
-            pos2(rect.right() - 14.0, rect.center().y + 9.0),
-        );
-        p.rect_filled(track, CornerRadius::same(3), COLOR_CARD_INNER);
-        p.rect_stroke(
-            track,
-            CornerRadius::same(3),
-            Stroke::new(1.0_f32, COLOR_BORDER),
-            StrokeKind::Inside,
-        );
-
-        let span = (dpi_max.saturating_sub(dpi_min)).max(1) as f32;
-        let caps = self.caps();
-        for (i, slot) in self.dpi_slots.iter().enumerate().take(self.slot_count()) {
-            if !slot.enabled {
-                continue;
-            }
-            let norm = ((slot.dpi.saturating_sub(dpi_min)) as f32 / span).clamp(0.0, 1.0);
-            let x = track.left() + norm * track.width();
-            let cy = track.center().y;
-            let (color, radius) = if i == self.default_slot {
-                (COLOR_ACCENT, 6.5)
-            } else if caps.supports_dpi_shift() && i == self.dpi_shift_slot {
-                (COLOR_GSHIFT, 5.5)
-            } else {
-                (Color32::from_rgb(148, 163, 184), 4.5)
-            };
-            p.circle_filled(pos2(x, cy), radius, color);
-            p.circle_stroke(pos2(x, cy), radius, Stroke::new(1.5_f32, COLOR_BG));
-            p.text(
-                pos2(x, rect.top() + 1.0),
-                Align2::CENTER_TOP,
-                format!("{}", slot.dpi),
-                FontId::proportional(10.0),
-                color,
-            );
-        }
+    fn start_x11_reset(&mut self, ctx: &egui::Context) {
+        self.busy_label = Some("Restaurando o padrão do fabricante...".into());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let vid = self.selected_vid_pid.map(|(v, _)| v).or(self.filter_vid);
+        let pid = self.selected_vid_pid.map(|(_, p)| p).or(self.filter_pid);
+        let applied_lighting = LightingEffect::Off;
+        self.writing = true;
+        self.run_hid(move || {
+            let info = driver::open_mouse(vid, pid)
+                .and_then(|mut m| {
+                    m.factory_reset()?;
+                    m.info()
+                })
+                .map_err(|e| format!("{e}"));
+            let _ = tx.send(WorkerResult::Saved {
+                applied_lighting,
+                info,
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn draw_assignments_section(&mut self, ui: &mut egui::Ui) {
@@ -2529,7 +2742,14 @@ impl MouseCtlApp {
             COLOR_ACCENT_DIM
         };
 
-        if caps.supports_g_shift() {
+        let x11 = self.is_x11();
+        if x11 {
+            section_header(
+                ui,
+                "Atribuições",
+                "Botões lidos do mouse. O conteúdo das macros fica só no arquivo local, pois o mouse não o devolve",
+            );
+        } else if caps.supports_g_shift() {
             section_header(
                 ui,
                 "Atribuições & G-Shift",
@@ -2573,6 +2793,9 @@ impl MouseCtlApp {
                     {
                         if is_gshift {
                             self.g_shift_buttons = default_g203_g_shift_buttons();
+                        } else if x11 {
+                            self.x11_map = ButtonMap::factory();
+                            self.buttons = self.x11_map.actions[..button_count].to_vec();
                         } else if caps.supports_g_shift() {
                             self.buttons = default_g203_buttons();
                         } else {
@@ -2610,7 +2833,7 @@ impl MouseCtlApp {
                     let summary = self
                         .current_layer_buttons()
                         .get(idx)
-                        .map(|a| truncate_label(&a.summary(), 13))
+                        .map(short_summary)
                         .unwrap_or_else(|| "-".into());
                     let btn = egui::Button::new(
                         RichText::new(format!("B{} • {summary}", idx + 1))
@@ -2625,6 +2848,25 @@ impl MouseCtlApp {
                     ))
                     .corner_radius(CornerRadius::same(7));
                     let resp = col.add_sized([col.available_width(), 30.0], btn);
+                    if sel {
+                        if std::mem::take(&mut self.scroll_to_button) {
+                            resp.scroll_to_me(Some(Align::Min));
+                        }
+                        // A fading ring shows which button the click on the drawing opened.
+                        let age = self
+                            .button_flash
+                            .map_or(1.0, |t| col.input(|i| i.time) - t) as f32;
+                        if age < 0.9 {
+                            let left = 1.0 - age / 0.9;
+                            col.painter().rect_stroke(
+                                resp.rect.expand(1.0 + 3.0 * left),
+                                CornerRadius::same(9),
+                                Stroke::new(2.0_f32, accent.gamma_multiply(left)),
+                                StrokeKind::Outside,
+                            );
+                            col.ctx().request_repaint();
+                        }
+                    }
                     if resp.hovered() {
                         self.list_hover_button = Some(idx);
                     }
@@ -2668,7 +2910,12 @@ impl MouseCtlApp {
                     }
                     let sel = current_cat == cat;
                     let btn = egui::Button::new(
-                        RichText::new(cat.label())
+                        // The X11 has no G-Shift or profile cycle; this tab holds its vendor functions.
+                        RichText::new(if x11 && cat == ActionCategoryUi::Special {
+                            "DPI & Funções"
+                        } else {
+                            cat.label()
+                        })
                             .size(12.0)
                             .strong()
                             .color(if sel { accent } else { COLOR_TEXT }),
@@ -2692,9 +2939,11 @@ impl MouseCtlApp {
                                 key: 0x06,
                             },
                             ActionCategoryUi::Media => ButtonAction::Media(MediaKey::PlayPause),
-                            ActionCategoryUi::Special => {
-                                ButtonAction::Special(SpecialFunction::DpiShift)
-                            }
+                            ActionCategoryUi::Special => ButtonAction::Special(if x11 {
+                                SpecialFunction::DpiCycle
+                            } else {
+                                SpecialFunction::DpiShift
+                            }),
                             ActionCategoryUi::Macro => ButtonAction::Macro(vec![
                                 MacroStep::KeyDown {
                                     modifiers: KeyModifiers::default(),
@@ -2807,9 +3056,35 @@ impl MouseCtlApp {
                     });
                 }
 
+                ButtonAction::Raw(raw) if x11 => {
+                    self.draw_x11_vendor_actions(ui, idx, Some(raw));
+                    ui.add_space(4.0);
+                    if ui.button("Voltar às funções de DPI e rolagem").clicked() {
+                        self.current_layer_buttons_mut()[idx] =
+                            ButtonAction::Special(SpecialFunction::DpiCycle);
+                        self.has_unsaved_changes = true;
+                    }
+                }
+
                 ButtonAction::Special(func) => {
+                    if x11 {
+                        self.draw_x11_vendor_actions(ui, idx, None);
+                        ui.add_space(4.0);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         for f in SpecialFunction::ALL {
+                            // Keep only what the X11 firmware has a code for.
+                            if x11
+                                && matches!(
+                                    f,
+                                    SpecialFunction::DpiShift
+                                        | SpecialFunction::DefaultDpi
+                                        | SpecialFunction::GShift
+                                        | SpecialFunction::CycleProfiles
+                                )
+                            {
+                                continue;
+                            }
                             let lbl = if f == SpecialFunction::CycleProfiles {
                                 "Ciclo de Perfil"
                             } else {
@@ -2858,18 +3133,25 @@ impl MouseCtlApp {
 
                 ButtonAction::Macro(mut steps) => {
                     let mut changed = false;
-                    let used_bytes = macro_encoded_len(&steps);
-                    let cap_bytes = 253usize;
+                    // The X11 counts key/button events; the G203 counts Flash bytes.
+                    let (used, cap, unit) = if x11 {
+                        let events = steps
+                            .iter()
+                            .filter(|s| !matches!(s, MacroStep::Delay { .. }))
+                            .count();
+                        (events, 46usize, "eventos")
+                    } else {
+                        (macro_encoded_len(&steps), 253usize, "bytes")
+                    };
+                    if x11 {
+                        self.draw_x11_macro_options(ui, idx);
+                    }
 
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Flash Macro — {used_bytes}/{cap_bytes} bytes"))
+                            RichText::new(format!("Macro — {used}/{cap} {unit}"))
                                 .size(12.0)
-                                .color(if used_bytes > cap_bytes {
-                                    COLOR_ERROR
-                                } else {
-                                    COLOR_MUTED
-                                }),
+                                .color(if used > cap { COLOR_ERROR } else { COLOR_MUTED }),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button("Limpar").clicked() {
@@ -2879,7 +3161,7 @@ impl MouseCtlApp {
                         });
                     });
                     ui.add(
-                        egui::ProgressBar::new((used_bytes as f32 / cap_bytes as f32).min(1.0))
+                        egui::ProgressBar::new((used as f32 / cap as f32).min(1.0))
                             .desired_height(5.0),
                     );
                     ui.add_space(6.0);
@@ -3079,12 +3361,61 @@ impl MouseCtlApp {
 
     /// Lighting panel for mode-based mice (Fantech Phantom II VX6): only the effects the firmware
     /// really has, plus speed / brightness. No free colour, 3 zones, 0x8081 preview or idle mode.
+    /// Functions only the X11 firmware has (double click, fire, browser keys, ...).
+    fn draw_x11_vendor_actions(&mut self, ui: &mut egui::Ui, idx: usize, current: Option<[u8; 4]>) {
+        ui.horizontal_wrapped(|ui| {
+            for name in vendor_action_names() {
+                let Ok(action) = parse_action(&format!("x11:{name}")) else {
+                    continue;
+                };
+                let ButtonAction::Raw(raw) = action else {
+                    continue;
+                };
+                let label = vendor_label(raw).unwrap_or(name);
+                if ui.selectable_label(current == Some(raw), label).clicked() {
+                    self.current_layer_buttons_mut()[idx] = ButtonAction::Raw(raw);
+                    self.has_unsaved_changes = true;
+                }
+            }
+        });
+    }
+
+    fn draw_x11_macro_options(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let Some(playback) = self.x11_map.playback.get_mut(idx) else {
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Repetição:").color(COLOR_MUTED));
+            for (repeat, label) in [
+                (Repeat::Times, "Um número de vezes"),
+                (Repeat::UntilKey, "Até apertar uma tecla"),
+                (Repeat::WhileHeld, "Enquanto segurar"),
+            ] {
+                if ui.radio_value(&mut playback.repeat, repeat, label).changed() {
+                    self.has_unsaved_changes = true;
+                }
+            }
+            if playback.repeat == Repeat::Times
+                && ui
+                    .add(egui::DragValue::new(&mut playback.loops).range(1..=255).suffix("x"))
+                    .changed()
+            {
+                self.has_unsaved_changes = true;
+            }
+        });
+    }
+
     fn draw_native_lighting_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let caps = self.caps();
+        let x11 = self.is_x11();
         section_header(
             ui,
             "Iluminação LED",
-            "Efeitos nativos do firmware, velocidade e brilho (este mouse não tem cor livre nem 3 zonas)",
+            if x11 {
+                "Efeitos nativos do firmware, cor, velocidade e brilho"
+            } else {
+                "Efeitos nativos do firmware, velocidade e brilho (este mouse não tem cor livre nem 3 zonas)"
+            },
         );
 
         card(ui, |ui| {
@@ -3098,7 +3429,7 @@ impl MouseCtlApp {
             ui.horizontal_wrapped(|ui| {
                 for &(name, value) in caps.native_led_modes() {
                     let selected = self.native_mode == value;
-                    let is_off = value == NATIVE_MODE_OFF;
+                    let is_off = name == "off";
                     let accent = if is_off { COLOR_WARN } else { COLOR_ACCENT };
                     let btn = egui::Button::new(
                         RichText::new(native_mode_label(name))
@@ -3106,7 +3437,7 @@ impl MouseCtlApp {
                             .color(if selected { accent } else { COLOR_TEXT }),
                     )
                     .fill(if selected {
-                        if is_off { Color32::from_rgb(56, 40, 14) } else { COLOR_ACCENT_DIM }
+                        if is_off { COLOR_WARN_BG } else { COLOR_ACCENT_DIM }
                     } else {
                         COLOR_CARD_INNER
                     })
@@ -3122,7 +3453,7 @@ impl MouseCtlApp {
                 }
             });
 
-            let lit = self.native_mode != NATIVE_MODE_OFF;
+            let lit = !self.native_off();
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(6.0);
@@ -3132,7 +3463,7 @@ impl MouseCtlApp {
                     if ui
                         .add(egui::Slider::new(
                             &mut self.native_speed,
-                            0..=caps.native_speed_max,
+                            u8::from(x11)..=caps.native_speed_max,
                         ))
                         .changed()
                     {
@@ -3144,7 +3475,7 @@ impl MouseCtlApp {
                     if ui
                         .add(egui::Slider::new(
                             &mut self.native_brightness,
-                            0..=caps.native_brightness_max,
+                            u8::from(x11)..=caps.native_brightness_max,
                         ))
                         .changed()
                     {
@@ -3152,6 +3483,26 @@ impl MouseCtlApp {
                     }
                 });
 
+                if x11 {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cor:").color(COLOR_MUTED));
+                        let mut color = self.rgb_color;
+                        if ui.color_edit_button_srgba(&mut color).changed() {
+                            self.set_color_from_rgb(RgbColor::new(color.r(), color.g(), color.b()));
+                            self.has_unsaved_changes = true;
+                        }
+                        ui.separator();
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (name, rgb) in PRESET_SWATCHES {
+                            let fill = Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+                            if swatch(ui, name, fill, self.rgb_color == fill) {
+                                self.set_color_from_rgb(rgb);
+                                self.has_unsaved_changes = true;
+                            }
+                        }
+                    });
+                    return;
+                }
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("Cores usadas no ciclo (paleta de 7 cores do mouse; tons aproximados na tela):")
@@ -3182,18 +3533,18 @@ impl MouseCtlApp {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
+                RichText::new(if x11 {
+                    "Velocidade de 1 a 5. O brilho (1 a 8) só vale nos modos fixos."
+                } else {
                     "Velocidade vai de 0 a 6: o valor 7 é reservado pelo firmware ao modo Desligado (Mute). \
-                     O brilho vai de 0 (mínimo) a 7 (máximo).",
-                )
+                     O brilho vai de 0 (mínimo) a 7 (máximo)."
+                })
                 .size(11.0)
                 .color(COLOR_MUTED),
             );
 
             ui.add_space(8.0);
-            let can_apply = self.device_info.is_some()
-                && self.busy_label.is_none()
-                && self.build_profile_config().is_some();
+            let can_apply = self.ready() && self.build_profile_config().is_some();
             if ui
                 .add_enabled(
                     can_apply,
@@ -3245,7 +3596,7 @@ impl MouseCtlApp {
                         COLOR_CARD_INNER
                     };
                     let stroke = if selected {
-                        Stroke::new(1.5_f32, COLOR_ACCENT)
+                        Stroke::new(1.0_f32, COLOR_ACCENT)
                     } else {
                         Stroke::new(1.0_f32, COLOR_BORDER)
                     };
@@ -3543,8 +3894,7 @@ impl MouseCtlApp {
             }
 
             ui.add_space(10.0);
-            let can_preview = self.device_info.is_some()
-                && self.busy_label.is_none()
+            let can_preview = self.ready()
                 && (self.hex_valid
                     || !matches!(self.rgb_mode, RgbModeUi::Fixed | RgbModeUi::Breathing));
             ui.horizontal_wrapped(|ui| {
@@ -3564,7 +3914,7 @@ impl MouseCtlApp {
                             .strong()
                             .color(COLOR_WARN),
                     )
-                    .fill(Color32::from_rgb(56, 40, 14))
+                    .fill(COLOR_WARN_BG)
                     .stroke(Stroke::new(1.0_f32, COLOR_WARN.gamma_multiply(0.65)));
                     if ui
                         .add_enabled(self.busy_label.is_none(), cancel_btn)
@@ -3733,7 +4083,7 @@ impl MouseCtlApp {
             );
             ui.add_space(6.0);
             Frame::new()
-                .fill(Color32::from_rgb(16, 36, 48))
+                .fill(COLOR_ACCENT_DIM)
                 .stroke(Stroke::new(1.0_f32, COLOR_ACCENT))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 7))
@@ -3791,7 +4141,7 @@ impl MouseCtlApp {
                                             egui::Button::new(
                                                 RichText::new("Confirmar").strong().color(COLOR_WARN),
                                             )
-                                            .fill(Color32::from_rgb(56, 40, 14))
+                                            .fill(COLOR_WARN_BG)
                                             .stroke(Stroke::new(1.0_f32, COLOR_WARN)),
                                         )
                                         .clicked()
@@ -3803,7 +4153,7 @@ impl MouseCtlApp {
                                     }
                                 } else if ui
                                     .add_enabled(
-                                        exists && !busy && self.device_info.is_some(),
+                                        exists && self.ready(),
                                         egui::Button::new("Restaurar"),
                                     )
                                     .clicked()
@@ -3855,7 +4205,7 @@ impl MouseCtlApp {
             );
             ui.add_space(6.0);
             let path = PathBuf::from(self.vx6_export_path.trim());
-            let has_dev = self.device_info.is_some() && !busy;
+            let has_dev = self.ready();
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(has_dev, egui::Button::new("Exportar estado atual"))
@@ -3872,7 +4222,7 @@ impl MouseCtlApp {
                             egui::Button::new(
                                 RichText::new("Confirmar importação").strong().color(COLOR_WARN),
                             )
-                            .fill(Color32::from_rgb(56, 40, 14))
+                            .fill(COLOR_WARN_BG)
                             .stroke(Stroke::new(1.0_f32, COLOR_WARN)),
                         )
                         .clicked()
@@ -3902,13 +4252,15 @@ impl MouseCtlApp {
         section_header(
             ui,
             "Memória Interna & Perfis Locais",
-            if native {
+            if self.is_x11() {
+                "O X11 grava direto no mouse (sem slots); aqui ficam seus perfis salvos em TOML"
+            } else if native {
                 "Perfil ativo e backups da memória do VX6, mais seus perfis salvos em TOML"
             } else {
                 "Gerencie os 5 slots Flash do G203 e seus perfis salvos em TOML"
             },
         );
-        if native {
+        if native && !self.is_x11() {
             self.draw_vx6_memory_card(ui, ctx);
         }
 
@@ -3948,7 +4300,7 @@ impl MouseCtlApp {
                 for s in &slots {
                     Frame::new()
                         .fill(if s.is_active {
-                            Color32::from_rgb(16, 36, 48)
+                            COLOR_ACCENT_DIM
                         } else {
                             COLOR_CARD_INNER
                         })
@@ -3971,14 +4323,14 @@ impl MouseCtlApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if !s.is_rom
                                         && ui
-                                            .add_enabled(!busy, egui::Button::new("Gravar Aqui"))
+                                            .add_enabled(!busy && !self.stale, egui::Button::new("Gravar Aqui"))
                                             .clicked()
                                     {
                                         save_to_sec = Some(s.sector);
                                     }
                                     if !s.is_active
                                         && ui
-                                            .add_enabled(!busy, egui::Button::new("Ativar Slot"))
+                                            .add_enabled(!busy && !self.stale, egui::Button::new("Ativar Slot"))
                                             .clicked()
                                     {
                                         activate_sec = Some(s.sector);
@@ -4125,7 +4477,7 @@ impl MouseCtlApp {
                                         self.renaming_index = Some(i);
                                         self.rename_buffer = p_clone.name.clone();
                                     }
-                                    let can_flash = self.device_info.is_some() && !busy;
+                                    let can_flash = self.ready();
                                     if ui
                                         .add_enabled(
                                             can_flash,
@@ -4267,47 +4619,102 @@ impl MouseCtlApp {
         ui.add_space(18.0);
     }
 
+    fn can_discard(&self) -> bool {
+        self.ready() && self.has_unsaved_changes
+    }
+
+    /// Put the screen back to what the mouse holds.
+    fn discard_changes(&mut self) {
+        let Some(info) = self.device_info.clone() else {
+            return;
+        };
+        let committed = self.committed_lighting();
+        if self.is_previewing_rgb {
+            self.stop_live_preview(true);
+            if let Some(i) = self.device_info.as_mut() {
+                i.onboard_mode = Some(true);
+            }
+        }
+        self.status = StatusBanner::Info("Alterações descartadas".into());
+        // May replace the status with an error reading the button cache.
+        self.sync_from_device_info(&info);
+        if let Some(effect) = committed {
+            self.apply_lighting_to_ui(effect);
+        }
+        self.x11_confirm_reset = false;
+    }
+
+    /// Ctrl+S applies, Esc discards. Runs before any widget is drawn.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            // Losing focus makes a field being typed in take its value in this frame.
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            self.apply_requested = true;
+        }
+        // An open field or popup keeps Esc for itself.
+        if !self.had_focus
+            && !ctx.memory(|m| m.any_popup_open())
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && self.can_discard()
+        {
+            self.discard_changes();
+        }
+    }
+
     fn draw_footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         Frame::new()
             .fill(COLOR_SIDEBAR)
-            .stroke(Stroke::new(1.0_f32, COLOR_BORDER))
-            .inner_margin(Margin::symmetric(16, 10))
+            .inner_margin(Margin::symmetric(14, 7))
             .show(ui, |ui| {
                 // Right-hand controls first (fixed width), then the status message gets *all* the
                 // remaining width and is ellipsized instead of overlapping or being cut off.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_save = self.device_info.is_some()
-                        && self.busy_label.is_none()
-                        && self.build_profile_config().is_some();
+                    let can_save = self.ready() && self.build_profile_config().is_some();
+                    let pending = can_save && self.has_unsaved_changes;
 
                     let save_btn = egui::Button::new(
-                        RichText::new("Aplicar e Salvar na Memória Interna")
+                        RichText::new("Aplicar")
                             .size(13.5)
                             .strong()
-                            .color(if can_save {
-                                Color32::from_rgb(8, 12, 18)
-                            } else {
-                                COLOR_MUTED
-                            }),
+                            .color(if pending { theme::CRUST } else { COLOR_MUTED }),
                     )
-                    .fill(if can_save { COLOR_ACCENT } else { COLOR_CARD_INNER })
+                    .fill(if pending { COLOR_ACCENT } else { Color32::TRANSPARENT })
                     .stroke(Stroke::new(
                         1.0_f32,
-                        if can_save { COLOR_ACCENT } else { COLOR_BORDER },
+                        if pending { COLOR_ACCENT } else { COLOR_BORDER },
                     ))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(264.0, 36.0));
+                    .min_size(Vec2::new(120.0, 30.0));
 
-                    if ui.add_enabled(can_save, save_btn).clicked() {
+                    if ui
+                        .add_enabled(can_save, save_btn)
+                        .on_hover_text("Grava na memória interna do mouse (Ctrl+S)")
+                        .clicked()
+                    {
                         self.spawn_apply_profile(ctx, None);
                     }
 
-                    if self.has_unsaved_changes && self.device_info.is_some() {
-                        badge(
-                            ui,
-                            "● Alterações pendentes",
-                            Color32::from_rgb(56, 40, 14),
-                            COLOR_WARN,
+                    if self.can_discard() {
+                        let discard = egui::Button::new(
+                            RichText::new("Descartar").size(12.5).color(COLOR_MUTED),
+                        )
+                        .frame(false)
+                        .min_size(Vec2::new(0.0, 30.0));
+                        if ui
+                            .add(discard)
+                            .on_hover_text("Volta ao que está no mouse (Esc)")
+                            .clicked()
+                        {
+                            self.discard_changes();
+                        }
+                    }
+
+                    if pending {
+                        ui.label(
+                            RichText::new("Alterações pendentes")
+                                .size(12.0)
+                                .color(COLOR_WARN),
                         );
                     }
 
@@ -4315,36 +4722,31 @@ impl MouseCtlApp {
                         if let Some(busy) = &self.busy_label {
                             ui.spinner();
                             ui.add(
-                                egui::Label::new(
-                                    RichText::new(busy.as_str()).color(COLOR_WARN).strong(),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(busy.as_str());
+                                egui::Label::new(RichText::new(busy.as_str()).color(COLOR_MUTED))
+                                    .truncate(),
+                            );
                             return;
                         }
-                        let (prefix, msg, fg, bg) = match &self.status {
-                            StatusBanner::Info(m) => ("", m, COLOR_MUTED, Color32::TRANSPARENT),
-                            StatusBanner::Preview(m) => {
-                                ("PRÉVIA: ", m, COLOR_WARN, Color32::from_rgb(56, 40, 14))
-                            }
-                            StatusBanner::Success(m) => ("OK: ", m, COLOR_SUCCESS, COLOR_SUCCESS_BG),
-                            StatusBanner::Error(m) => ("Erro: ", m, COLOR_ERROR, COLOR_ERROR_BG),
+                        let (prefix, msg, color) = match &self.status {
+                            StatusBanner::Info(m) => ("", m, COLOR_MUTED),
+                            StatusBanner::Preview(m) => ("Prévia ", m, COLOR_WARN),
+                            StatusBanner::Success(m) => ("", m, COLOR_SUCCESS),
+                            StatusBanner::Error(m) => ("Erro: ", m, COLOR_ERROR),
                         };
                         let full = format!("{prefix}{msg}");
-                        Frame::new()
-                            .fill(bg)
-                            .stroke(Stroke::new(
-                                if bg == Color32::TRANSPARENT { 0.0_f32 } else { 1.0_f32 },
-                                fg.gamma_multiply(0.5),
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, color);
+                        ui.add(
+                            egui::Label::new(RichText::new(&full).size(12.0).color(
+                                if matches!(self.status, StatusBanner::Error(_)) {
+                                    color
+                                } else {
+                                    COLOR_MUTED
+                                },
                             ))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                let text = RichText::new(&full).color(fg).size(12.0);
-                                let text = if bg == Color32::TRANSPARENT { text } else { text.strong() };
-                                ui.add(egui::Label::new(text).truncate()).on_hover_text(&full);
-                            });
+                            .truncate(),
+                        )
+                        .on_hover_text(&full);
                     });
                 });
             });
@@ -4353,7 +4755,36 @@ impl MouseCtlApp {
 
 impl eframe::App for MouseCtlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // If user closed the window while in temporary RGB preview (Host Mode),
+        // stop the 0x8081 streamer and restore the mouse to Onboard Memory Mode.
+        if self.live_preview.is_some() {
+            self.stop_live_preview(true);
+        } else if self.is_previewing_rgb {
+            let vid = self.selected_vid_pid.map(|(v, _)| v).or(self.filter_vid);
+            let pid = self.selected_vid_pid.map(|(_, p)| p).or(self.filter_pid);
+            let committed = self.committed_lighting();
+            if let Ok(mut mouse) = driver::open_mouse(vid, pid) {
+                let _ = mouse.finish_preview(committed);
+            }
+            self.is_previewing_rgb = false;
+        }
+        for preview in self.preview_stopping.drain(..) {
+            let _ = preview.join();
+        }
+        if self.writing {
+            self.hid.finish();
+        }
+    }
+}
+
+impl MouseCtlApp {
+    fn show(&mut self, ctx: &egui::Context) {
         self.poll_worker();
+        self.handle_shortcuts(ctx);
         // Keep the "mouse picker" current when a second mouse is plugged in / removed.
         if !self.mouse_scan_running
             && self.busy_label.is_none()
@@ -4362,13 +4793,30 @@ impl eframe::App for MouseCtlApp {
             self.mouse_scan_running = true;
             let tx = self.tx.clone();
             let repaint = ctx.clone();
-            std::thread::spawn(move || {
+            self.run_hid(move || {
                 let mice = driver::detect_mice().unwrap_or_default();
                 let _ = tx.send(WorkerResult::MiceScanned(mice));
                 repaint.request_repaint();
             });
         }
         ctx.request_repaint_after(MOUSE_SCAN_EVERY);
+        if self.is_x11()
+            && !self.battery_running
+            && self.battery_polled.is_none_or(|t| t.elapsed() >= BATTERY_EVERY)
+        {
+            self.battery_running = true;
+            self.battery_polled = Some(Instant::now());
+            let tx = self.tx.clone();
+            let repaint = ctx.clone();
+            let vid = self.selected_vid_pid.map(|(v, _)| v);
+            let pid = self.selected_vid_pid.map(|(_, p)| p);
+            std::thread::spawn(move || {
+                let wait = Duration::from_secs(10);
+                let level = driver::attack_shark_x11::read_battery(vid, pid, wait);
+                let _ = tx.send(WorkerResult::Battery(level.ok().flatten()));
+                repaint.request_repaint();
+            });
+        }
         let led = self.compute_led_frame(ctx);
         let zones = led.zones();
 
@@ -4382,11 +4830,10 @@ impl eframe::App for MouseCtlApp {
         // Fixed left navigation sidebar (G HUB style)
         egui::SidePanel::left("nav_sidebar")
             .resizable(false)
-            .exact_width(190.0)
+            .exact_width(232.0)
             .frame(
                 Frame::new()
                     .fill(COLOR_SIDEBAR)
-                    .stroke(Stroke::new(1.0_f32, COLOR_BORDER))
                     .inner_margin(Margin::symmetric(12, 12)),
             )
             .show(ctx, |ui| {
@@ -4400,7 +4847,6 @@ impl eframe::App for MouseCtlApp {
             .frame(
                 Frame::new()
                     .fill(COLOR_HERO_BG)
-                    .stroke(Stroke::new(1.0_f32, COLOR_BORDER))
                     .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| {
@@ -4418,9 +4864,32 @@ impl eframe::App for MouseCtlApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let interactive = self.busy_label.is_none()
-                            && (self.device_info.is_some()
-                                || self.section == NavSection::MemoryProfiles);
+                        if self.loading() {
+                            skeleton(ui);
+                            return;
+                        }
+                        if let Some(path) = self.no_access.clone() {
+                            card(ui, |ui| {
+                                card_title(ui, "Sem permissão para acessar o mouse");
+                                ui.label(
+                                    RichText::new(format!(
+                                        "O sistema recusou o acesso a {path}: a regra udev do \
+                                         mousectl não está instalada ou ainda não foi aplicada. \
+                                         Rode ./install.sh na pasta do projeto (ou instale a saída \
+                                         de `mousectl udev-rules` em \
+                                         /etc/udev/rules.d/70-mousectl.rules) e reconecte o mouse."
+                                    ))
+                                    .color(COLOR_WARN),
+                                );
+                                if ui.button("Tentar novamente").clicked() {
+                                    self.spawn_refresh(ctx);
+                                }
+                            });
+                            ui.add_space(8.0);
+                        }
+                        let interactive = self.section == NavSection::MemoryProfiles
+                            && self.busy_label.is_none()
+                            || self.ready();
                         ui.add_enabled_ui(interactive, |ui| match self.section {
                             NavSection::Performance => self.draw_performance_section(ui),
                             NavSection::Assignments => self.draw_assignments_section(ui),
@@ -4434,22 +4903,11 @@ impl eframe::App for MouseCtlApp {
 
         // Push any color/zone/effect edits immediately to the running 0x8081 live preview thread.
         self.sync_live_preview_effect();
-    }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // If user closed the window while in temporary RGB preview (Host Mode),
-        // stop the 0x8081 streamer and restore the mouse to Onboard Memory Mode.
-        if self.live_preview.is_some() {
-            self.stop_live_preview(true);
-        } else if self.is_previewing_rgb {
-            let vid = self.selected_vid_pid.map(|(v, _)| v).or(self.filter_vid);
-            let pid = self.selected_vid_pid.map(|(_, p)| p).or(self.filter_pid);
-            let committed = self.committed_lighting();
-            if let Ok(mut mouse) = driver::open_mouse(vid, pid) {
-                let _ = mouse.finish_preview(committed);
-            }
-            self.is_previewing_rgb = false;
+        if std::mem::take(&mut self.apply_requested) && self.can_discard() {
+            self.spawn_apply_profile(ctx, None);
         }
+        self.had_focus = ctx.memory(|m| m.focused().is_some());
     }
 }
 
@@ -4516,6 +4974,20 @@ fn pretty_vx6_profile(header: &str) -> String {
     }
 }
 
+/// What may be typed in a DPI badge: the number, with or without "DPI" or a thousands dot.
+fn parse_dpi(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let number = text
+        .strip_suffix("DPI")
+        .or_else(|| text.strip_suffix("dpi"))
+        .unwrap_or(text);
+    let digits: String = number
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '.')
+        .collect();
+    digits.parse::<u32>().ok().map(f64::from)
+}
+
 /// Human readable state of a backup file ("64 bytes • há 2 min" / "ainda não existe").
 fn backup_file_status(path: &std::path::Path) -> String {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -4542,48 +5014,169 @@ fn telemetry_tile(ui: &mut egui::Ui, label: &str, value: &str, value_color: Colo
     Frame::new()
         .fill(COLOR_CARD)
         .stroke(Stroke::new(1.0_f32, COLOR_BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(8, 6))
+        .corner_radius(CornerRadius::same(theme::RADIUS))
+        .inner_margin(Margin::symmetric(6, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(label).size(9.5).color(COLOR_MUTED));
+                ui.label(RichText::new(label).size(10.0).color(COLOR_MUTED));
                 ui.add(
                     egui::Label::new(RichText::new(value).size(12.5).strong().color(value_color))
-                        .truncate(),
-                )
-                .on_hover_text(value);
+                        .wrap(),
+                );
             });
         });
 }
 
 fn section_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(20.0).strong().color(COLOR_TEXT));
+    ui.label(RichText::new(title).size(19.0).strong().color(COLOR_TEXT));
     ui.label(RichText::new(subtitle).size(12.0).color(COLOR_MUTED));
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 }
 
 fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
         .fill(COLOR_CARD)
         .stroke(Stroke::new(1.0_f32, COLOR_BORDER))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(14))
+        .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
 }
 
+fn card_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).size(14.0).strong().color(COLOR_TEXT));
+}
+
 fn badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
     Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, COLOR_BORDER))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(theme::RADIUS))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.0).strong().color(fg));
         });
+}
+
+/// A badge only as wide as its text, centred by the parent layout.
+fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(11.5), fg);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(18.0, 6.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS), bg);
+    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, fg);
+}
+
+/// Round quick-colour button; true when clicked.
+fn swatch(ui: &mut egui::Ui, name: &str, color: Color32, selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let resp = resp.on_hover_text(name);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), selected, name)
+    });
+    let p = ui.painter();
+    p.circle_filled(rect.center(), 8.0, color);
+    if selected || resp.hovered() {
+        let ring = if selected { COLOR_TEXT } else { COLOR_MUTED };
+        p.circle_stroke(rect.center(), 10.5, Stroke::new(1.5_f32, ring));
+    }
+    resp.clicked()
+}
+
+/// Colour dot of a DPI stage; a click switches the stage on or off.
+fn stage_dot(ui: &mut egui::Ui, i: usize, color: Color32, on: bool, can_toggle: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+    let resp = resp.on_hover_text(match (on, can_toggle) {
+        (true, true) => "Desativar estágio",
+        (true, false) => "Pelo menos um estágio precisa ficar ativo",
+        (false, _) => "Ativar estágio",
+    });
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            can_toggle,
+            on,
+            format!("Estágio {}", i + 1),
+        )
+    });
+    let p = ui.painter();
+    if on {
+        p.circle_filled(rect.center(), 6.0, color);
+    } else {
+        p.circle_stroke(rect.center(), 5.5, Stroke::new(1.5_f32, color.gamma_multiply(0.5)));
+    }
+    if resp.hovered() && can_toggle {
+        p.circle_stroke(rect.center(), 8.5, Stroke::new(1.0_f32, color));
+    }
+    resp.clicked() && can_toggle
+}
+
+/// Block standing in for content that has not arrived yet.
+fn placeholder(ui: &mut egui::Ui, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::CARD_RADIUS),
+        theme::INSET,
+        Stroke::new(1.0_f32, COLOR_CARD),
+        StrokeKind::Inside,
+    );
+}
+
+fn skeleton(ui: &mut egui::Ui) {
+    for height in [44.0, 280.0, 90.0, 120.0] {
+        placeholder(ui, height);
+        ui.add_space(4.0);
+    }
+}
+
+/// Button action in the few characters a callout or grid cell has.
+fn short_summary(action: &ButtonAction) -> String {
+    let short = match action {
+        ButtonAction::MouseButton(b) => match b {
+            MouseButtonCode::Left => "Esquerdo",
+            MouseButtonCode::Right => "Direito",
+            MouseButtonCode::Middle => "Meio",
+            MouseButtonCode::Back => "Voltar",
+            MouseButtonCode::Forward => "Avançar",
+        },
+        ButtonAction::Special(f) => match f {
+            SpecialFunction::DpiCycle => "Ciclo DPI",
+            SpecialFunction::DpiShift => "DPI Shift",
+            SpecialFunction::DpiUp => "DPI +",
+            SpecialFunction::DpiDown => "DPI -",
+            SpecialFunction::DefaultDpi => "DPI padrão",
+            SpecialFunction::GShift => "G-Shift",
+            SpecialFunction::CycleProfiles => "Perfis",
+            SpecialFunction::ScrollUp => "Rolar acima",
+            SpecialFunction::ScrollDown => "Rolar abaixo",
+            SpecialFunction::TiltLeft => "Scroll esq.",
+            SpecialFunction::TiltRight => "Scroll dir.",
+        },
+        ButtonAction::Media(m) => match m {
+            MediaKey::PlayPause => "Play/Pause",
+            MediaKey::NextTrack => "Próxima",
+            MediaKey::PrevTrack => "Anterior",
+            MediaKey::Mute => "Mudo",
+            MediaKey::VolumeUp => "Volume +",
+            MediaKey::VolumeDown => "Volume -",
+        },
+        ButtonAction::Macro(steps) => return format!("Macro ({})", steps.len()),
+        ButtonAction::Raw(raw) if vendor_label(*raw).is_some() => {
+            match vendor_label(*raw).unwrap_or_default() {
+                "Disparo (fire)" => "Disparo",
+                "Player de mídia" => "Player mídia",
+                "Meu computador" => "Meu PC",
+                "Navegador: recarregar" => "Recarregar",
+                label => return label.replace("Navegador: ", "Nav. "),
+            }
+        }
+        other => return truncate_label(&other.summary(), 13),
+    };
+    short.to_string()
 }
 
 fn describe_lighting_short(effect: LightingEffect) -> String {
@@ -4724,5 +5317,14 @@ mod tests {
         );
         assert_ne!(wave[0], wave[1]);
         assert_ne!(wave[1], wave[2]);
+    }
+
+    #[test]
+    fn x11_vendor_functions_fit_their_chips() {
+        use crate::driver::attack_shark_x11_buttons::{parse_action, vendor_action_names};
+        for name in vendor_action_names() {
+            let label = short_summary(&parse_action(&format!("x11:{name}")).unwrap());
+            assert!(!label.ends_with("...") && label.chars().count() <= 13, "{name}: {label}");
+        }
     }
 }

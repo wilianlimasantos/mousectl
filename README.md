@@ -127,7 +127,7 @@ git clone <your-fork-or-repo-url> mousectl && cd mousectl
 ```bash
 cargo build --release
 sudo install -Dm755 target/release/mousectl /usr/local/bin/mousectl
-sudo install -Dm644 data/99-mousectl.rules /etc/udev/rules.d/99-mousectl.rules
+sudo install -Dm644 data/70-mousectl.rules /etc/udev/rules.d/70-mousectl.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=usb --subsystem-match=hidraw --action=change
 # optional launcher + icon (user scope)
@@ -135,7 +135,7 @@ install -Dm644 data/mousectl.desktop ~/.local/share/applications/mousectl.deskto
 install -Dm644 data/mousectl.svg     ~/.local/share/icons/hicolor/scalable/apps/mousectl.svg
 ```
 
-Then **unplug and replug the mouse once**. The rule (`data/99-mousectl.rules`) does three things:
+Then **unplug and replug the mouse once**. The rule (`data/70-mousectl.rules`) does three things:
 
 1. 🔓 `MODE="0666"` + `TAG+="uaccess"` — non-root access to the mouse's `hidraw` nodes;
 2. 🔋 forces USB `power/control=on` — no autosuspend (a suspend cycle would wipe the 3-Zone overlay);
@@ -237,6 +237,32 @@ mousectl --device 30fa:1040 info                 # explicit VID:PID; also: --dev
 The GUI adapts to the VX6 (only its real LED effects, 6 DPI stages, 5 plain buttons — no 3-zone, colour picker, `0x8081` preview, idle mode or G-Shift) and its Memory tab manages the raw-memory backups (export / import / restore `.bin`). The Logitech restore snapshot
 (`last_profile.toml`) and the udev restore rule are **never** touched by the VX6.
 
+## 🦈 Attack Shark X11 (experimental)
+
+USB cable (`1d57:fa55`) and 2.4 GHz receiver (`1d57:fa60`), CLI and GUI. The protocol comes from
+static analysis of the vendor app. Over the 2.4 GHz dongle, DPI, lighting mode, polling rate, debounce,
+angle snap, ripple control and the button map have been written and read back on a real mouse;
+**writing over the cable is still untested**. Battery level works over the dongle. The mouse returns
+its button map but not macro contents, which are kept in `~/.config/mousectl/x11-buttons.toml`.
+**Macros, the sleep timers and `reset` have not been tried on a mouse yet.** Bluetooth is not
+implemented. Protocol notes: [docs/ATTACKSHARK_X11_PROTOCOL.md](docs/ATTACKSHARK_X11_PROTOCOL.md).
+
+```bash
+mousectl --device x11 info
+mousectl --device x11 dpi --stages 800,1600,2400,3200,5000,22000 --default-slot 1
+mousectl --device x11 rate 1000
+mousectl --device x11 rgb native --mode static --brightness 6
+mousectl --device x11 rgb fixed 00ff00
+mousectl --device x11 power --sleep 0.5 --deep-sleep 10 --debounce 4
+mousectl --device x11 sensor --angle-snap off --ripple on
+mousectl --device x11 battery
+mousectl --device x11 buttons list
+mousectl --device x11 buttons set back key:ctrl+c
+mousectl --device x11 buttons set forward 'macro:kd:a;wait:50;ku:a' --repeat while-held
+mousectl --device x11 buttons reset
+mousectl --device x11 reset --yes
+```
+
 ## 🏗️ Architecture
 
 ```text
@@ -248,7 +274,9 @@ src/
 │   ├── fantech_vx6.rs     "Instant" chip driver (Feature report ID 7)
 │   └── hidpp/         HID++ transport, feature table, 0x8100 profile layout
 ├── ui/                art.rs (per-model vector drawing) · led_sim.rs (LED effect simulators)
-├── gui.rs             egui application: tabs, device picker, worker threads
+├── gui.rs             egui application: tabs, device picker, panels and state
+├── worker.rs          the one thread that does the GUI's HID I/O
+├── cache.rs           last state read from each mouse, shown on open
 ├── profiles.rs        local profile library (~/.config/mousectl/profiles.toml)
 ├── restore.rs         --restore-last / --guard logic
 ├── hwlock.rs          cross-process hardware lock
@@ -282,10 +310,17 @@ plug USB ─► udev "add" on the HID++ interface (bInterfaceNumber 01) ─► s
 
 ## 🩺 Troubleshooting
 
+**Moving to another Linux machine:** clone the repo there and run `./install.sh` — the udev rule is what
+grants access to `/dev/hidraw*`, so copying only the binary is not enough (if you did, install the rule
+with `mousectl udev-rules | sudo tee /etc/udev/rules.d/70-mousectl.rules`, then
+`sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw`). When access is
+refused, both the CLI and the GUI say so. Profiles live in `$XDG_CONFIG_HOME/mousectl` (default
+`~/.config/mousectl`); copy that folder to take them with you.
+
 | Symptom | Check |
 |---|---|
 | `No supported mouse found` / permission denied | Rule installed? `ls -l /dev/hidraw*` should show `crw-rw-rw-`; replug after installing |
-| Colors do not return after replugging | `journalctl -b \| grep mousectl`; confirm `/usr/local/bin/mousectl` exists and the rule file matches `data/99-mousectl.rules` |
+| Colors do not return after replugging | `journalctl -b \| grep mousectl`; confirm `/usr/local/bin/mousectl` exists and the rule file matches `data/70-mousectl.rules` |
 | Colors change by themselves | Only possible with 3 Zones (RAM overlay). Check that `--guard` is running: `pgrep -a mousectl`; check `cat /sys/bus/usb/devices/*/power/control` for the mouse is `on` |
 | Rule never fires | Do **not** combine `ATTRS{idVendor}` with `ATTRS{bInterfaceNumber}` in one udev rule: all parent keys must match the *same* parent device. The shipped rule selects the interface with `DEVPATH` for that reason |
 

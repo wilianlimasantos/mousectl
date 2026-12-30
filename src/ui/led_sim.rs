@@ -309,6 +309,21 @@ pub fn vx6_frame(mode: &str, speed: u8, brightness: u8, mask: u8, t: f32) -> Led
 }
 
 /// Whether an effect changes over time (the GUI keeps repainting only when needed).
+/// Simulate an Attack Shark X11 native mode (`speed` 1..=5). Timing is illustrative.
+pub fn x11_frame(mode: &str, color: Color32, speed: u8, brightness: u8, t: f32) -> LedFrame {
+    let ph = t * (0.1 + f32::from(speed) * 0.08);
+    let pulse = (0.5 - 0.5 * (ph * std::f32::consts::TAU).cos()).max(0.05);
+    let level = f32::from(brightness.min(8)) / 8.0;
+    let rainbow = |p: f32| hsv_to_color32(p.fract(), 1.0, 1.0);
+    match mode {
+        "off" => LedFrame::off(),
+        "breathing" | "breathing-dpi" => LedFrame::solid(scale_color(color, pulse)),
+        "neon" => LedFrame::solid(rainbow(ph * 0.5)),
+        "color-breathing" => LedFrame::solid(scale_color(rainbow(ph.floor() / 7.0), pulse)),
+        _ => LedFrame::solid(scale_color(color, level.max(0.15))),
+    }
+}
+
 pub fn vx6_is_animated(mode: &str) -> bool {
     !matches!(mode, "off" | "steady")
 }
