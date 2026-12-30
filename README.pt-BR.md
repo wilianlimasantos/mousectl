@@ -2,7 +2,7 @@
 
 # 🖱️ mousectl
 
-**GUI + CLI nativos para Linux que configuram a *memória interna* de mouses gamer via HID++ 2.0 — sem nuvem, sem Windows, sem serviço pesado em segundo plano.**
+**GUI + CLI nativos para Linux que configuram a *memória interna* de mouses gamer — sem nuvem, sem Windows, sem serviço pesado em segundo plano.**
 
 [🇺🇸 Read in English (README.md)](README.md)
 
@@ -11,6 +11,7 @@
 ![HID++ 2.0](https://img.shields.io/badge/protocolo-HID%2B%2B%202.0-00B8FC)
 ![Logitech G203 LIGHTSYNC](https://img.shields.io/badge/Logitech-G203%20LIGHTSYNC-00C8FF?logo=logitech&logoColor=white)
 ![Fantech Phantom II VX6](https://img.shields.io/badge/Fantech-Phantom%20II%20VX6-E4002B)
+![Attack Shark X11](https://img.shields.io/badge/Attack%20Shark-X11%20(novo%2C%20experimental)-FF8C00)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
 </div>
@@ -23,10 +24,12 @@
 
 ## ✨ Visão geral
 
-O `mousectl` fala HID++ 2.0 direto com o mouse por `/dev/hidraw*` e grava as configurações na **memória não-volátil do próprio mouse**.
+> 🆕 **Novidade:** suporte ao [Attack Shark X11](#-attack-shark-x11-experimental) (cabo USB e receptor 2.4 GHz), ainda experimental.
+
+O `mousectl` fala direto com o mouse por `/dev/hidraw*` (HID++ 2.0 ou o protocolo do próprio fabricante) e grava as configurações na **memória não-volátil do próprio mouse**.
 DPI, polling rate, botões e iluminação continuam valendo em qualquer computador — com ou sem o `mousectl` rodando.
 
-- 🖱️ **Multi-dispositivo**: Logitech **G203 LIGHTSYNC** e Fantech **Phantom II VX6** atrás de uma única trait `MouseDriver` — escolhidos automaticamente na barra lateral da GUI, ou com `--device` na CLI.
+- 🖱️ **Multi-dispositivo**: Logitech **G203 LIGHTSYNC**, Fantech **Phantom II VX6** e **Attack Shark X11** atrás de uma única trait `MouseDriver` — escolhidos automaticamente na barra lateral da GUI, ou com `--device` na CLI.
 - 🎛️ **Interface gráfica** (egui, X11 + Wayland) no estilo G HUB — abas Desempenho, Atribuições, Iluminação e Memória/Perfis — com um **desenho vetorial exclusivo de cada mouse** e prévia animada do LED em tempo real.
 - ⌨️ **CLI completa** para scripts e uso sem interface.
 - 🔌 **Plugou, restaurou**: uma regra udev reaplica o último perfil a cada conexão (≈ 0,2 s depois que o mouse responde).
@@ -38,11 +41,14 @@ DPI, polling rate, botões e iluminação continuam valendo em qualquer computad
 |---|---|---|---|
 | **Logitech G203 LIGHTSYNC** | `046d:c092` | HID++ 2.0 (flash `0x8100`, EEPROM `0x8071`, zonas `0x8081`) | ✅ Testado (firmware `U173.02_B0008`, CachyOS + KDE Plasma) |
 | **Fantech Phantom II VX6** | `30fa:1040` | Chip "Instant", HID Feature report ID 7 ([notas do protocolo](docs/FANTECH_VX6_PROTOCOL.md)) | ✅ Testado em hardware (LED apagado/efeitos conferidos a olho; DPI/botões por read-back) |
+| 🆕 **Attack Shark X11** | `1d57:fa55` (cabo), `1d57:fa60` (2.4 GHz) | HID Feature reports do fabricante ([notas do protocolo](docs/ATTACKSHARK_X11_PROTOCOL.md)) | 🧪 Experimental: verificado em parte pelo 2.4 GHz; gravação pelo cabo não testada |
 | Logitech G102/G203 *Prodigy* | `046d:c084` | HID++ 2.0 (via `0x8070`) | ⚠️ Previsto, **não testado** |
 
-Detalhes do VX6 na [seção própria](#-fantech-phantom-ii-vx6-30fa1040) mais abaixo.
+Detalhes do [VX6](#-fantech-phantom-ii-vx6-30fa1040) e do [X11](#-attack-shark-x11-experimental) nas seções próprias mais abaixo.
 
 ## 🚀 Recursos
+
+A tabela abaixo descreve o Logitech G203; os limites do VX6 e do X11 estão nas seções próprias.
 
 | Área | O que dá para fazer |
 |---|---|
@@ -58,21 +64,21 @@ Detalhes do VX6 na [seção própria](#-fantech-phantom-ii-vx6-30fa1040) mais ab
 
 ## 🖼️ Interface gráfica
 
-`mousectl` (sem argumentos) abre a GUI. A barra lateral começa com um **card do mouse** (selo `LOGITECH` / `FANTECH`, modelo, `VID:PID`, status da conexão);
+`mousectl` (sem argumentos) abre a GUI. A barra lateral começa com um **card do mouse** (selo do fabricante, modelo, `VID:PID`, status da conexão);
 com dois ou mais mouses conectados ele vira um seletor e a troca é instantânea (o USB é re-escaneado a cada poucos segundos). O restante se adapta ao mouse selecionado
 pelas capacidades do driver (`DriverCaps`): um controle que o hardware não tem simplesmente não aparece.
 
-- **Desenho vetorial por modelo** (`src/ui/art.rs`): silhueta própria para cada mouse — G203 com a faixa de LED em "U" de 3 zonas e o logo `G`; VX6 com faixas de LED laterais, emblema hexagonal da Fantech e contorno mais agressivo.
+- **Desenho vetorial por modelo** (`src/ui/art.rs`): silhueta própria para cada mouse — G203 com a faixa de LED em "U" de 3 zonas e o logo `G`; VX6 com faixas de LED laterais, emblema hexagonal da Fantech e contorno mais agressivo; o X11 também tem desenho próprio.
 - **Prévia animada do LED** (`src/ui/led_sim.rs`, ~60 FPS, sem acesso ao hardware): o desenho renderiza o efeito escolhido em tempo real — G203: Off / Fixed / Breathing / Cycle / ColorWave / 3 Zonas; VX6: *Mute* e os efeitos nativos (Neon, Flicker, Star Trek, Water, Enraptured, …) respeitando velocidade 0–6, brilho 0–7 e a máscara de cores. Com a *Pré-visualização* no hardware ativa (G203), o desenho usa o mesmo relógio dos quadros enviados ao mouse, ficando sincronizado com o LED físico. As cores da paleta do VX6 são aproximadas: o protocolo não as expõe.
 - **Interativa entre abas**: *Desempenho* destaca o estágio de DPI ativo (S1…S5 / S6) com anel e selo no desenho; *Atribuições* acende o botão sob o cursor/selecionado no desenho e mostra a ação mapeada (e a camada G-Shift no G203).
-- **Aba Memória & Perfis por modelo**: G203 — slots internos; VX6 — perfil ativo, estado dos backups automáticos (`~/.config/mousectl/vx6-backup-*.bin`) e botões de **exportar / importar / restaurar** backups `.bin` (cabeçalho validado antes de gravar, confirmação antes de restaurar, resultado conferido por leitura).
+- **Aba Memória & Perfis por modelo**: G203 — slots internos; X11 — só o modo onboard (sem slots para alternar); VX6 — perfil ativo, estado dos backups automáticos (`~/.config/mousectl/vx6-backup-*.bin`) e botões de **exportar / importar / restaurar** backups `.bin` (cabeçalho validado antes de gravar, confirmação antes de restaurar, resultado conferido por leitura).
 
 | Aba | Para quê |
 |---|---|
-| **Desempenho** | Estágios de DPI, estágio padrão/shift, polling rate |
-| **Atribuições** | Remapeamento de botões, camada G-Shift (G203), macros (G203) |
-| **Iluminação** | G203: todos os modos RGB, 3 Zonas, iluminação idle, prévia no hardware · VX6: efeitos nativos, velocidade, brilho, cores |
-| **Memória / Perfis** | G203: slots internos · VX6: perfil ativo + backups `.bin` · ambos: biblioteca local de perfis, importar/exportar `.toml` |
+| **Desempenho** | Estágios de DPI, estágio padrão/shift, polling rate · X11: angle snap, ripple control, debounce, tempos de suspensão, padrão de fábrica, nível de bateria |
+| **Atribuições** | Remapeamento de botões, camada G-Shift (G203), macros (G203, X11) · X11: funções do fabricante |
+| **Iluminação** | G203: todos os modos RGB, 3 Zonas, iluminação idle, prévia no hardware · VX6: efeitos nativos, velocidade, brilho, cores · X11: 7 efeitos, cor, velocidade, brilho |
+| **Memória / Perfis** | G203: slots internos · VX6: perfil ativo + backups `.bin` · todos: biblioteca local de perfis, importar/exportar `.toml` |
 
 ## 💡 RGB LIGHTSYNC — arquitetura dual-memory
 
@@ -164,9 +170,10 @@ Veja [Interface gráfica](#-interface-gráfica) para o que cada aba faz.
 | `mousectl rgb off\|fixed\|breathing\|cycle\|wave\|three-zone` | Iluminação do G203 (`--no-persist` = temporário) |
 | `mousectl rgb native --mode … --speed 0-6 --brightness 0-7 [--color-mask 1-127]` | Efeitos nativos do VX6 (`off` = Mute) |
 | `mousectl mode onboard\|host` | Memória interna vs controle pelo software host (G203) |
+| `mousectl power` / `sensor` / `battery` / `buttons` / `reset` | Attack Shark X11 ([exemplos](#-attack-shark-x11-experimental)) |
 | `mousectl udev-rules` | Imprime a regra udev embutida |
 | `mousectl --restore-last [--guard] [--resync-nv] [--profile-file CAMINHO]` | Reaplica o último perfil Logitech salvo (o que o udev executa) |
-| `--device g203\|vx6\|VID:PID\|#N`, `--vid`, `--pid` | Global: escolhe um entre vários mouses conectados |
+| `--device g203\|vx6\|x11\|VID:PID\|#N`, `--vid`, `--pid` | Global: escolhe um entre vários mouses conectados |
 
 Exemplos:
 
@@ -202,7 +209,7 @@ mousectl --restore-last --guard                 # ...e mantém o overlay de 3 Zo
 mousectl --restore-last --resync-nv             # também regrava a EEPROM 0x8071 (lento, raramente necessário)
 ```
 
-Filtros globais: `--vid 046d --pid c092`, ou `--device g203|vx6|VID:PID|#N` para escolher entre vários mouses conectados. Toda escrita bem-sucedida do Logitech pela CLI/GUI também atualiza
+Filtros globais: `--vid 046d --pid c092`, ou `--device g203|vx6|x11|VID:PID|#N` para escolher entre vários mouses conectados. Toda escrita bem-sucedida do Logitech pela CLI/GUI também atualiza
 `~/.config/mousectl/last_profile.toml`, que é o que a restauração lê.
 
 > ℹ️ Os perfis nomeados são gerenciados pela GUI (aba **Memória / Perfis**); ainda não existe o subcomando `profile`.
@@ -246,6 +253,13 @@ mas não o conteúdo das macros, que fica em `~/.config/mousectl/x11-buttons.tom
 **Macros, os tempos de suspensão e o `reset` ainda não foram testados em um mouse.** Bluetooth não está
 implementado. Notas do protocolo: [docs/ATTACKSHARK_X11_PROTOCOL.md](docs/ATTACKSHARK_X11_PROTOCOL.md).
 
+| Área | Suporte |
+|---|---|
+| **DPI** | Até 8 estágios, 50–22000 DPI (passos de 50 até 10000, 100 até 20000, 200 acima) |
+| **Botões** | 6 botões: mouse, teclado, mídia, funções do fabricante e macros |
+| **LED** | `off`, `static`, `breathing`, `neon`, `color-breathing`, `static-dpi`, `breathing-dpi`; cor livre, velocidade 1–5, brilho 1–8 (só nos modos fixos). Cor, velocidade e brilho ainda não foram testados em um mouse |
+| **Sensor / energia** | Angle snap, ripple control, debounce 4–50 ms, sleep 0,5–30 min, deep sleep 1–60 min |
+
 ```bash
 mousectl --device x11 info
 mousectl --device x11 dpi --stages 800,1600,2400,3200,5000,22000 --default-slot 1
@@ -271,6 +285,8 @@ src/
 │   ├── mod.rs         trait MouseDriver, DriverCaps (modelo de capacidades), detect_mice()/open_mouse()
 │   ├── logitech_g203.rs   driver HID++ 2.0 (G203 LIGHTSYNC / Prodigy)
 │   ├── fantech_vx6.rs     driver do chip "Instant" (Feature report ID 7)
+│   ├── attack_shark_x11.rs          driver do Attack Shark X11
+│   ├── attack_shark_x11_buttons.rs  mapa de botões e macros do X11
 │   └── hidpp/         transporte HID++, tabela de features, layout de perfil 0x8100
 ├── ui/                art.rs (desenho vetorial por modelo) · led_sim.rs (simuladores de efeito de LED)
 ├── gui.rs             aplicação egui: abas, seletor de mouse, painéis e estado
@@ -328,6 +344,8 @@ plugar USB ─► udev "add" na interface HID++ (bInterfaceNumber 01) ─► sys
 ## 🗺️ Roadmap
 
 - [x] Driver do Fantech Phantom II VX6 (`30fa:1040`)
+- [x] Driver do Attack Shark X11 (cabo + 2.4 GHz, experimental)
+- [ ] Attack Shark X11: verificar gravação pelo cabo e macros no hardware; Bluetooth
 - [ ] Mais dispositivos via trait `MouseDriver`
 - [ ] Outros mouses Logitech HID++ 2.0 (validar G102 / G203 Prodigy, depois mais)
 - [ ] Subcomando CLI `profile` (listar / aplicar / importar / exportar)
