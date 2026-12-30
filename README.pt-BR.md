@@ -114,7 +114,7 @@ Como esse overlay vive na RAM, ele precisa ser reaplicado a cada ciclo de energi
 ### Rápida (recomendada)
 
 ```bash
-git clone <url-do-repositorio> mousectl && cd mousectl
+git clone https://github.com/wilianlimasantos/mousectl.git mousectl && cd mousectl
 ./install.sh            # compila + binário + regra udev + atalho (sudo só para arquivos de sistema)
 ```
 
@@ -128,6 +128,7 @@ sudo install -Dm755 target/release/mousectl /usr/local/bin/mousectl
 sudo install -Dm644 data/70-mousectl.rules /etc/udev/rules.d/70-mousectl.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=usb --subsystem-match=hidraw --action=change
+sudo udevadm settle
 # atalho + ícone (opcional, escopo do usuário)
 install -Dm644 data/mousectl.desktop ~/.local/share/applications/mousectl.desktop
 install -Dm644 data/mousectl.svg     ~/.local/share/icons/hicolor/scalable/apps/mousectl.svg
