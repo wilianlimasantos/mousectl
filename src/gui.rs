@@ -163,8 +163,8 @@ impl NavSection {
             Self::Assignments => format!("{} botões", caps.button_count),
             Self::Lighting if caps.supports_native_lighting() => "Efeitos nativos & brilho".into(),
             Self::Lighting => "Efeitos, 3 Zonas & Inativo".into(),
-            // Mice with native LED modes have no Flash profile slots.
-            Self::MemoryProfiles if caps.supports_native_lighting() => "Perfis TOML".into(),
+            // Mice without Flash profile slots have TOML profiles only.
+            Self::MemoryProfiles if caps.supports_native_lighting() || !caps.supports_free_rgb_color() => "Perfis TOML".into(),
             Self::MemoryProfiles => "Slots Flash & TOML".into(),
         }
     }
@@ -663,7 +663,7 @@ impl MouseCtlApp {
     fn is_x11(&self) -> bool {
         self.device_info
             .as_ref()
-            .is_some_and(|i| i.driver == driver::attack_shark_x11::DRIVER_NAME)
+            .is_some_and(|i| driver::oem_1d57::models::is_oem_driver(&i.driver))
     }
 
     fn native_off(&self) -> bool {
@@ -676,18 +676,15 @@ impl MouseCtlApp {
 
     /// Snap a DPI to a value the selected mouse's sensor table can express.
     fn snap_dpi(&self, dpi: u16) -> u16 {
-        if self.is_x11() {
-            return driver::attack_shark_x11::snap_dpi(dpi);
+        if let Some(driver) = self.device_info.as_ref().map(|i| i.driver.as_str()) {
+            if driver::oem_1d57::models::is_oem_driver(driver) {
+                return driver::oem_1d57::snap_dpi_by_driver(driver, dpi);
+            }
+            if driver == "fantech-vx6" {
+                return driver::fantech_vx6::snap_dpi(dpi);
+            }
         }
-        let is_vx6 = self
-            .device_info
-            .as_ref()
-            .is_some_and(|i| i.driver == "fantech-vx6");
-        if is_vx6 {
-            driver::fantech_vx6::snap_dpi(dpi)
-        } else {
-            dpi
-        }
+        dpi
     }
 
     fn native_mode_name(&self) -> &'static str {
@@ -701,8 +698,13 @@ impl MouseCtlApp {
 
     fn build_native_lighting(&self) -> NativeLighting {
         let x11 = self.is_x11();
-        // The X11 only has a user brightness in its two static modes and no colour mask.
-        let brightness = !x11 || matches!(self.native_mode_name(), "static" | "static-dpi");
+        // OEM 1D57 mice only keep a user brightness in their model-specific static modes.
+        let brightness_ok = self
+            .device_info
+            .as_ref()
+            .and_then(|i| driver::oem_1d57::models::ModelSpec::from_driver_name(&i.driver))
+            .is_none_or(|spec| spec.brightness_modes.contains(&self.native_mode));
+        let brightness = !x11 || brightness_ok;
         NativeLighting {
             mode: Some(self.native_mode_name().to_string()),
             speed: Some(if x11 {
@@ -1163,7 +1165,9 @@ impl MouseCtlApp {
     fn sync_from_device_info(&mut self, info: &DeviceInfo) {
         let (dpi_min, dpi_max) = info.dpi_range;
         let snap = |dpi: u16| -> u16 {
-            if info.driver == "fantech-vx6" {
+            if driver::oem_1d57::models::is_oem_driver(&info.driver) {
+                driver::oem_1d57::snap_dpi_by_driver(&info.driver, dpi)
+            } else if info.driver == "fantech-vx6" {
                 driver::fantech_vx6::snap_dpi(dpi)
             } else {
                 dpi
@@ -1177,7 +1181,13 @@ impl MouseCtlApp {
         if !info.caps.supports_three_zone() && self.rgb_mode == RgbModeUi::ThreeZone {
             self.rgb_mode = RgbModeUi::Fixed;
         }
-        if info.driver == driver::attack_shark_x11::DRIVER_NAME {
+        if self.section == NavSection::Lighting
+            && !info.caps.supports_free_rgb_color()
+            && !info.caps.supports_native_lighting()
+        {
+            self.section = NavSection::Performance;
+        }
+        if driver::oem_1d57::models::is_oem_driver(&info.driver) {
             match ButtonMap::load(&ButtonMap::cache_path()) {
                 Ok(map) => {
                     self.x11_map = map.unwrap_or_else(ButtonMap::factory);
@@ -1478,6 +1488,8 @@ impl MouseCtlApp {
                         },
                     }
                 }
+            } else if !caps.supports_free_rgb_color() {
+                LightingEffect::Off
             } else {
                 self.build_lighting_effect()
             },
@@ -1525,15 +1537,20 @@ impl MouseCtlApp {
         let t = self.sim_time(ctx);
         let animated;
         let frame = if self.is_x11() {
-            let mode = self.native_mode_name();
-            animated = !matches!(mode, "off" | "static" | "static-dpi");
-            led_sim::x11_frame(
-                mode,
-                self.rgb_color,
-                self.native_speed,
-                self.native_brightness,
-                t,
-            )
+            if !self.is_native_led() {
+                animated = false;
+                LedFrame::off()
+            } else {
+                let mode = self.native_mode_name();
+                animated = !matches!(mode, "off" | "static" | "static-dpi");
+                led_sim::x11_frame(
+                    mode,
+                    self.rgb_color,
+                    self.native_speed,
+                    self.native_brightness,
+                    t,
+                )
+            }
         } else if self.is_native_led() {
             let mode = self.native_mode_name();
             animated = led_sim::vx6_is_animated(mode);
@@ -1785,9 +1802,9 @@ impl MouseCtlApp {
             let key = (m.vendor_id, m.product_id);
             let active = self.selected_vid_pid == Some(key);
             let fantech = m.driver_name == "fantech-vx6";
-            let x11 = m.driver_name == driver::attack_shark_x11::DRIVER_NAME;
+            let x11 = driver::oem_1d57::models::is_oem_driver(m.driver_name);
             let (name, initial, vcol) = if x11 {
-                ("Attack Shark X11", "X", COLOR_WARN)
+                (m.model_hint, "X", COLOR_WARN)
             } else if fantech {
                 ("Phantom II VX6", "F", FANTECH_RED)
             } else {
@@ -1950,6 +1967,12 @@ impl MouseCtlApp {
         let nav_caps = self.caps();
         ui.spacing_mut().item_spacing.y = 2.0;
         for nav in NavSection::ALL {
+            if nav == NavSection::Lighting
+                && !nav_caps.supports_free_rgb_color()
+                && !nav_caps.supports_native_lighting()
+            {
+                continue;
+            }
             let active = self.section == nav;
             let (rect, resp) = ui.allocate_exact_size(
                 vec2(ui.available_width(), 46.0),
@@ -2090,7 +2113,9 @@ impl MouseCtlApp {
             // Model header
             let title = match &self.device_info {
                 // The dongle only reports a generic product string.
-                Some(_) if self.is_x11() => "Attack Shark X11".to_string(),
+                Some(i) if self.is_x11() => driver::oem_1d57::models::ModelSpec::from_driver_name(&i.driver)
+                    .map(|s| s.display_name.to_string())
+                    .unwrap_or_else(|| i.product_name.clone()),
                 Some(i) => i.product_name.clone(),
                 None if self.loading() => "Procurando mouse...".to_string(),
                 None => "Nenhum mouse lido".to_string(),
@@ -3534,10 +3559,14 @@ impl MouseCtlApp {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(if x11 {
-                    "Velocidade de 1 a 5. O brilho (1 a 8) só vale nos modos fixos."
+                    format!(
+                        "Velocidade de 1 a {}. O brilho (1 a {}) só vale nos modos fixos.",
+                        caps.native_speed_max, caps.native_brightness_max
+                    )
                 } else {
                     "Velocidade vai de 0 a 6: o valor 7 é reservado pelo firmware ao modo Desligado (Mute). \
                      O brilho vai de 0 (mínimo) a 7 (máximo)."
+                        .to_string()
                 })
                 .size(11.0)
                 .color(COLOR_MUTED),
@@ -3569,6 +3598,14 @@ impl MouseCtlApp {
     fn draw_lighting_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.is_native_led() {
             self.draw_native_lighting_section(ui, ctx);
+            return;
+        }
+        if !self.caps().supports_free_rgb_color() {
+            section_header(
+                ui,
+                "Iluminação LED",
+                "Este modelo não possui iluminação RGB configurável por software",
+            );
             return;
         }
         section_header(
@@ -4253,7 +4290,7 @@ impl MouseCtlApp {
             ui,
             "Memória Interna & Perfis Locais",
             if self.is_x11() {
-                "O X11 grava direto no mouse (sem slots); aqui ficam seus perfis salvos em TOML"
+                "Grava direto no mouse (sem slots); aqui ficam seus perfis salvos em TOML"
             } else if native {
                 "Perfil ativo e backups da memória do VX6, mais seus perfis salvos em TOML"
             } else {
@@ -4271,7 +4308,7 @@ impl MouseCtlApp {
             .map(|i| i.onboard_slots.clone())
             .unwrap_or_default();
 
-        if !native {
+        if !native && !self.is_x11() {
         card(ui, |ui| {
             ui.label(
                 RichText::new("Slots de Memória Interna do Mouse (Flash 0x8100)")
@@ -4812,7 +4849,7 @@ impl MouseCtlApp {
             let pid = self.selected_vid_pid.map(|(_, p)| p);
             std::thread::spawn(move || {
                 let wait = Duration::from_secs(10);
-                let level = driver::attack_shark_x11::read_battery(vid, pid, wait);
+                let level = driver::oem_1d57::read_battery(vid, pid, wait);
                 let _ = tx.send(WorkerResult::Battery(level.ok().flatten()));
                 repaint.request_repaint();
             });

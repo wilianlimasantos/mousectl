@@ -26,7 +26,7 @@ const UDEV_RULES: &str = include_str!("../data/70-mousectl.rules");
 )]
 struct Cli {
     /// Select which connected mouse to talk to: `vid:pid` (e.g. 30fa:1040), a driver alias
-    /// (`g203`, `vx6`, `x11`) or `#N` (N-th entry of `mousectl list`). Default: first supported mouse.
+    /// (`g203`, `vx6`, `x11`, `x6`, `v6`) or `#N` (N-th entry of `mousectl list`). Default: first supported mouse.
     #[arg(long, global = true, value_name = "SELECTOR")]
     device: Option<String>,
 
@@ -580,7 +580,7 @@ fn run(mut cli: Cli) -> Result<()> {
         Commands::Buttons { action } => run_buttons(cli.vid, cli.pid, action),
         Commands::Battery { timeout } => {
             let wait = std::time::Duration::from_secs(timeout.min(600));
-            match driver::attack_shark_x11::read_battery(cli.vid, cli.pid, wait)? {
+            match driver::oem_1d57::read_battery(cli.vid, cli.pid, wait)? {
                 Some(b) => {
                     let state = if b.charging { " (charging)" } else { "" };
                     println!("Battery: {}%{state}", b.percent);

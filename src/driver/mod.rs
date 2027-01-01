@@ -3,6 +3,7 @@ pub mod attack_shark_x11_buttons;
 pub mod fantech_vx6;
 pub mod hidpp;
 pub mod logitech_g203;
+pub mod oem_1d57;
 
 use crate::error::{MouseError, Result};
 use hidapi::HidApi;
@@ -1045,16 +1046,16 @@ pub fn detect_mice() -> Result<Vec<DetectedMouse>> {
     let mut found = Vec::new();
     found.extend(logitech_g203::detect(&api));
     found.extend(fantech_vx6::detect(&api));
-    // Keep the X11 last: it must not take over as the default mouse.
-    found.extend(attack_shark_x11::detect(&api));
+    // Keep Attack Shark OEM 1D57 last: it must not take over as the default mouse.
+    found.extend(oem_1d57::detect(&api));
     Ok(found)
 }
 
 /// Resolve a `--device` selector to a `(vid, pid)` filter.
 ///
 /// Accepted forms: `vid:pid` (hex, e.g. `30fa:1040`), a driver alias (`g203`, `vx6`, `logitech`,
-/// `fantech`, `x11`, or a full driver name from `mousectl list`) or `#N` / `N` = N-th entry (1-based) of
-/// `mousectl list`.
+/// `fantech`, `x11`, `x6`, `v6`, or a full driver name from `mousectl list`) or `#N` / `N` = N-th
+/// entry (1-based) of `mousectl list`.
 pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
     let s = sel.trim().to_ascii_lowercase();
     if let Some((v, p)) = s.split_once(':') {
@@ -1063,6 +1064,12 @@ pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
         if let (Ok(v), Ok(p)) = (vid, pid) {
             return Ok((v, p));
         }
+    }
+    match s.as_str() {
+        "x11" | "attackshark-x11" => oem_1d57::set_preferred_model(Some(oem_1d57::models::OemModel::X11)),
+        "x6" | "attackshark-x6" => oem_1d57::set_preferred_model(Some(oem_1d57::models::OemModel::X6)),
+        "v6" | "attackshark-v6" => oem_1d57::set_preferred_model(Some(oem_1d57::models::OemModel::V6)),
+        _ => {}
     }
     let mice = detect_mice()?;
     let idx = s.trim_start_matches('#').parse::<usize>().ok();
@@ -1080,7 +1087,10 @@ pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
     let alias_matches = |m: &DetectedMouse| match s.as_str() {
         "g203" | "g102" | "logitech" => m.driver_name == "logitech-g203",
         "vx6" | "fantech" | "phantom" | "phantom2" => m.driver_name == "fantech-vx6",
-        "x11" | "attackshark" => m.driver_name == attack_shark_x11::DRIVER_NAME,
+        "x11" => m.driver_name == oem_1d57::models::DRIVER_X11,
+        "x6" => m.driver_name == oem_1d57::models::DRIVER_X6,
+        "v6" => m.driver_name == oem_1d57::models::DRIVER_V6,
+        "attackshark" => oem_1d57::models::is_oem_driver(m.driver_name),
         other => m.driver_name == other,
     };
     mice.iter()
@@ -1088,7 +1098,7 @@ pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
         .map(|m| (m.vendor_id, m.product_id))
         .ok_or_else(|| {
             MouseError::InvalidArgument(format!(
-                "--device {sel}: no matching connected device (try `vid:pid`, `g203`, `vx6`, `x11` or `#N`; see `mousectl list`)"
+                "--device {sel}: no matching connected device (try `vid:pid`, `g203`, `vx6`, `x11`, `x6`, `v6` or `#N`; see `mousectl list`)"
             ))
         })
 }
@@ -1127,7 +1137,7 @@ fn open_mouse_with(
         Err(e) => keep_failure(&mut failure, e),
     }
 
-    match attack_shark_x11::try_open(&api, filter_vid, filter_pid, hold_hw_lock) {
+    match oem_1d57::try_open(&api, filter_vid, filter_pid, hold_hw_lock) {
         Ok(Some(driver)) => return Ok(Box::new(driver)),
         Ok(None) => {}
         Err(e) => keep_failure(&mut failure, e),

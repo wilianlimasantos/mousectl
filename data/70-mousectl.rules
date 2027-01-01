@@ -37,15 +37,22 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", ATTRS{idProduct
 SUBSYSTEM=="usb", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1040", MODE="0666", TAG+="uaccess"
 ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="30fa", ATTR{idProduct}=="1040", TEST=="power/control", ATTR{power/control}="on"
 
-# Attack Shark X11 (USB cable 1d57:fa55, 2.4 GHz receiver 1d57:fa60): vendor feature reports on the
-# hidraw node with Usage Page 0x000B. The settings live in the mouse, nothing to restore on plug-in.
+# Attack Shark OEM 1D57 (X11 cable 1d57:fa55, X6 cable 1d57:fa61, V6 cable 1d57:2224, shared 2.4 GHz
+# receiver 1d57:fa60): vendor feature reports on the hidraw node with Usage Page 0x000B.
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa55", MODE="0666", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa61", MODE="0666", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="2224", MODE="0666", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60", MODE="0666", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa55", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa61", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="2224", MODE="0666", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60", MODE="0666", TAG+="uaccess"
 ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="1d57", ATTR{idProduct}=="fa60", TEST=="power/control", ATTR{power/control}="on"
 
-# Attack Shark X11 over Bluetooth ("X11 mouse 1/2"). The ID comes from the vendor app and is NOT yet
-# confirmed on a mouse, and mousectl does not talk Bluetooth yet. A Bluetooth HID device has no usb
-# parent (no idVendor/idProduct attributes), so it is matched by its HID name, bus 0005.
+# Attack Shark over Bluetooth (X11 045E:0055, X6 045E:0040, V6 045E:0224). The IDs come from the
+# vendor apps and are NOT yet confirmed on Linux (mousectl does not talk Bluetooth yet). A Bluetooth
+# HID device has no usb parent (no idVendor/idProduct attributes), so it is matched by its HID name,
+# bus 0005.
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:0055.*", MODE="0666", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:0040.*", MODE="0666", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:0224.*", MODE="0666", TAG+="uaccess"

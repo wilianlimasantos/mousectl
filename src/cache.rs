@@ -4,7 +4,8 @@
 //! profile parser reads the settings) plus `cache_*` keys, which that parser ignores. It is only
 //! ever displayed; nothing is written to a mouse from it.
 
-use crate::driver::attack_shark_x11::{self as x11, Battery};
+use crate::driver::oem_1d57::models::ModelSpec;
+use crate::driver::oem_1d57::protocol::Battery;
 use crate::driver::{
     fantech_vx6, DeviceInfo, DriverCaps, LightingEffect, NativeLedState, OnboardProfileConfig,
     OnboardSlotInfo, PowerSettings,
@@ -149,16 +150,15 @@ fn parse(content: &str) -> Option<Cached> {
     let one = |key: &str| values(key).first().copied();
 
     let driver = one("driver")?.to_string();
+    let oem_spec = ModelSpec::from_driver_name(&driver);
     let caps = match driver.as_str() {
         "logitech-g203" => DriverCaps::logitech_g203(),
         "fantech-vx6" => fantech_vx6::CAPS,
-        x11::DRIVER_NAME => x11::CAPS,
-        _ => return None,
+        _ => oem_spec.map(|s| s.caps)?,
     };
     let dpi_range = match driver.as_str() {
-        x11::DRIVER_NAME => (x11::DPI_MIN, x11::DPI_MAX),
         "fantech-vx6" => (fantech_vx6::snap_dpi(0), fantech_vx6::snap_dpi(u16::MAX)),
-        _ => (200, 8000),
+        _ => oem_spec.map_or((200, 8000), |s| (s.dpi_min, s.dpi_max)),
     };
     let native_led = one("native").and_then(|v| {
         let n: Vec<u8> = v.split(',').filter_map(|x| x.parse().ok()).collect();
@@ -267,6 +267,32 @@ mod tests {
         assert_eq!(again.info.power, first.info.power);
         assert_eq!(again.info.power.unwrap().ripple_control, Some(true));
         assert_eq!(again.battery.unwrap().percent, 58);
+    }
+
+    #[test]
+    fn x6_and_v6_state_round_trip() {
+        let x6_text = "[[profiles]]\nname = \"c\"\npolling_rate_hz = 1000\ndpi_stages = [800, 26000]\n\
+                       default_dpi_index = 1\nrgb_mode = \"fixed\"\nrgb_color = \"#FF00AA\"\n\
+                       cache_driver = attackshark-x6\ncache_product = Attack Shark X6\ncache_vid = 7511\n\
+                       cache_pid = 64097\ncache_native = 9,6,4,0\ncache_power = 5,1,8,0,1\n\
+                       cache_battery = 80,0\n";
+        let x6 = parse(x6_text).unwrap();
+        assert_eq!(x6.info.dpi_range, (50, 26000));
+        assert_eq!(x6.info.caps.native_speed_max, 8);
+        let x6_again = parse(&serialize(&x6.info, None, x6.battery)).unwrap();
+        assert_eq!(x6_again.info.dpi_stages, [800, 26000]);
+
+        let v6_text = "[[profiles]]\nname = \"c\"\npolling_rate_hz = 1000\ndpi_stages = [800, 25000]\n\
+                       default_dpi_index = 1\nrgb_mode = \"off\"\nrgb_color = \"#000000\"\n\
+                       cache_driver = attackshark-v6\ncache_product = Attack Shark V6\ncache_vid = 7511\n\
+                       cache_pid = 8740\ncache_power = 10,1,8,0,1\ncache_battery = 95,1\n";
+        let v6 = parse(v6_text).unwrap();
+        assert_eq!(v6.info.dpi_range, (50, 25000));
+        assert!(!v6.info.caps.supports_free_rgb_color());
+        assert!(!v6.info.caps.supports_native_lighting());
+        let v6_again = parse(&serialize(&v6.info, None, v6.battery)).unwrap();
+        assert_eq!(v6_again.info.dpi_stages, [800, 25000]);
+        assert_eq!(v6_again.battery.unwrap().percent, 95);
     }
 
     #[test]
