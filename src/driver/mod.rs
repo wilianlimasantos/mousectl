@@ -1,5 +1,6 @@
 pub mod attack_shark_x11;
 pub mod attack_shark_x11_buttons;
+pub mod delux_m800;
 pub mod fantech_vx6;
 pub mod hidpp;
 pub mod logitech_g203;
@@ -116,6 +117,8 @@ pub struct PowerSettings {
     pub debounce_ms: Option<u8>,
     pub angle_snap: Option<bool>,
     pub ripple_control: Option<bool>,
+    /// Lift-off distance (`false` = 1 mm / low, `true` = 2 mm / high; Delux M800 Mini / Mini 2).
+    pub lod_high: Option<bool>,
 }
 
 /// What a driver / mouse model can actually do. The GUI shows only the controls whose capability
@@ -1046,7 +1049,8 @@ pub fn detect_mice() -> Result<Vec<DetectedMouse>> {
     let mut found = Vec::new();
     found.extend(logitech_g203::detect(&api));
     found.extend(fantech_vx6::detect(&api));
-    // Keep Attack Shark OEM 1D57 last: it must not take over as the default mouse.
+    // Keep Attack Shark / Delux OEM 1D57 last: it must not take over as the default mouse.
+    found.extend(delux_m800::detect(&api));
     found.extend(oem_1d57::detect(&api));
     Ok(found)
 }
@@ -1054,8 +1058,8 @@ pub fn detect_mice() -> Result<Vec<DetectedMouse>> {
 /// Resolve a `--device` selector to a `(vid, pid)` filter.
 ///
 /// Accepted forms: `vid:pid` (hex, e.g. `30fa:1040`), a driver alias (`g203`, `vx6`, `logitech`,
-/// `fantech`, `x11`, `x6`, `v6`, or a full driver name from `mousectl list`) or `#N` / `N` = N-th
-/// entry (1-based) of `mousectl list`.
+/// `fantech`, `x11`, `x6`, `v6`, `m800`, `m800-1`, `m800-2`, `delux`, or a full driver name from
+/// `mousectl list`) or `#N` / `N` = N-th entry (1-based) of `mousectl list`.
 pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
     let s = sel.trim().to_ascii_lowercase();
     if let Some((v, p)) = s.split_once(':') {
@@ -1069,6 +1073,15 @@ pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
         "x11" | "attackshark-x11" => oem_1d57::set_preferred_model(Some(oem_1d57::models::OemModel::X11)),
         "x6" | "attackshark-x6" => oem_1d57::set_preferred_model(Some(oem_1d57::models::OemModel::X6)),
         "v6" | "attackshark-v6" => oem_1d57::set_preferred_model(Some(oem_1d57::models::OemModel::V6)),
+        "m800" | "m800-mini" | "delux" | "delux-m800-mini" => {
+            oem_1d57::set_preferred_model(Some(oem_1d57::models::OemModel::DeluxM800Mini))
+        }
+        "m800-1" | "m800-mini-1" | "delux-m800-mini-1" => {
+            oem_1d57::set_preferred_model(Some(oem_1d57::models::OemModel::DeluxM800Mini1))
+        }
+        "m800-2" | "m800-mini-2" | "delux-m800-mini-2" => {
+            oem_1d57::set_preferred_model(Some(oem_1d57::models::OemModel::DeluxM800Mini2))
+        }
         _ => {}
     }
     let mice = detect_mice()?;
@@ -1090,6 +1103,10 @@ pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
         "x11" => m.driver_name == oem_1d57::models::DRIVER_X11,
         "x6" => m.driver_name == oem_1d57::models::DRIVER_X6,
         "v6" => m.driver_name == oem_1d57::models::DRIVER_V6,
+        "m800" | "delux" => oem_1d57::models::is_delux_driver(m.driver_name),
+        "m800-mini" => m.driver_name == delux_m800::DRIVER_M800_MINI,
+        "m800-1" | "m800-mini-1" => m.driver_name == delux_m800::DRIVER_M800_MINI_1,
+        "m800-2" | "m800-mini-2" => m.driver_name == delux_m800::DRIVER_M800_MINI_2,
         "attackshark" => oem_1d57::models::is_oem_driver(m.driver_name),
         other => m.driver_name == other,
     };
@@ -1098,9 +1115,26 @@ pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
         .map(|m| (m.vendor_id, m.product_id))
         .ok_or_else(|| {
             MouseError::InvalidArgument(format!(
-                "--device {sel}: no matching connected device (try `vid:pid`, `g203`, `vx6`, `x11`, `x6`, `v6` or `#N`; see `mousectl list`)"
+                "--device {sel}: no matching connected device (try `vid:pid`, `g203`, `vx6`, `x11`, `x6`, `v6`, `m800`, `m800-1`, `m800-2` or `#N`; see `mousectl list`)"
             ))
         })
+}
+
+/// Listen for the next battery event on any supported OEM `1D57` mouse (wired, `FA60`, or `FA65`).
+pub fn read_oem_battery(
+    filter_vid: Option<u16>,
+    filter_pid: Option<u16>,
+    timeout: std::time::Duration,
+) -> Result<Option<oem_1d57::protocol::Battery>> {
+    if filter_pid == Some(delux_m800::PID_DONGLE_4K) {
+        return delux_m800::read_battery(filter_vid, filter_pid, timeout);
+    }
+    match oem_1d57::read_battery(filter_vid, filter_pid, timeout) {
+        Err(MouseError::DeviceNotFound) if filter_pid.is_none() => {
+            delux_m800::read_battery(filter_vid, filter_pid, timeout)
+        }
+        other => other,
+    }
 }
 
 /// Open the first matching supported mouse (optionally filtered by VID/PID).
@@ -1132,6 +1166,12 @@ fn open_mouse_with(
     }
 
     match fantech_vx6::try_open(&api, filter_vid, filter_pid, hold_hw_lock) {
+        Ok(Some(driver)) => return Ok(Box::new(driver)),
+        Ok(None) => {}
+        Err(e) => keep_failure(&mut failure, e),
+    }
+
+    match delux_m800::try_open(&api, filter_vid, filter_pid, hold_hw_lock) {
         Ok(Some(driver)) => return Ok(Box::new(driver)),
         Ok(None) => {}
         Err(e) => keep_failure(&mut failure, e),

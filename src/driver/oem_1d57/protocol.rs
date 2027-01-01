@@ -1,4 +1,4 @@
-//! Wire codecs for OEM `0x1D57` Attack Shark mice (X11, X6, V6).
+//! Wire codecs for OEM `0x1D57` mice (Attack Shark X11/X6/V6 and Delux M800 Mini/1/2).
 
 use crate::driver::attack_shark_x11_buttons as buttons;
 use crate::driver::oem_1d57::models::{
@@ -26,6 +26,7 @@ pub const DEBOUNCE_MIN_MS: u8 = 4;
 pub const DEBOUNCE_MAX_MS: u8 = 50;
 
 pub const POLLING: [(u16, u8); 4] = [(125, 8), (250, 4), (500, 2), (1000, 1)];
+pub const POLLING_8K: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 
 /// Big-endian 16-bit sum of `report[3..end]`, stored at `end`.
 pub fn put_checksum(report: &mut [u8], end: usize) {
@@ -53,7 +54,7 @@ pub fn check_range(what: &str, value: u8, min: u8, max: u8) -> Result<()> {
     }
 }
 
-pub fn check_power(p: &PowerSettings) -> Result<()> {
+pub fn check_power_for(spec: &ModelSpec, p: &PowerSettings) -> Result<()> {
     if let Some(min) = p.deep_sleep_minutes {
         check_range("deep sleep minutes", min, 1, DEEP_SLEEP_MAX)?;
     }
@@ -61,12 +62,24 @@ pub fn check_power(p: &PowerSettings) -> Result<()> {
         check_range("sleep time (half minutes)", t, 1, SLEEP_HALF_MINUTES_MAX)?;
     }
     if let Some(ms) = p.debounce_ms {
-        check_range("debounce (ms)", ms, DEBOUNCE_MIN_MS, DEBOUNCE_MAX_MS)?;
-        if ms % 2 != 0 {
+        check_range(
+            "debounce (ms)",
+            ms,
+            spec.debounce_min_ms,
+            spec.debounce_max_ms,
+        )?;
+        if spec.debounce_step_ms > 1 && ms % spec.debounce_step_ms != 0 {
             return Err(MouseError::InvalidArgument(format!(
-                "debounce (ms) must be even, got {ms}"
+                "debounce (ms) must be a multiple of {}, got {ms}",
+                spec.debounce_step_ms
             )));
         }
+    }
+    if p.lod_high.is_some() && !spec.lod_in_byte3 {
+        return Err(MouseError::InvalidArgument(format!(
+            "{} does not support configurable LOD",
+            spec.display_name
+        )));
     }
     Ok(())
 }
@@ -195,6 +208,30 @@ fn decode_dpi_v6(code: u8, x2: bool, bit6: bool, bit7: bool) -> Option<u16> {
     }
 }
 
+pub fn snap_dpi_mini1(dpi: u16) -> u16 {
+    let dpi = dpi.clamp(50, 12000);
+    let step = if dpi <= 10000 { 50 } else { 100 };
+    (dpi + step / 2) / step * step
+}
+
+fn encode_dpi_mini1(dpi: u16) -> Result<(u8, bool)> {
+    if !(50..=12000).contains(&dpi) || snap_dpi_mini1(dpi) != dpi {
+        return Err(MouseError::InvalidArgument(format!(
+            "DPI {dpi} is not supported by the Delux M800 Mini 1 (50..=12000; nearest: {})",
+            snap_dpi_mini1(dpi)
+        )));
+    }
+    Ok(if dpi <= 10000 {
+        (sensor_code(dpi / 50), false)
+    } else {
+        (sensor_code(dpi / 100), true)
+    })
+}
+
+fn decode_dpi_mini1(code: u8, x2: bool) -> Option<u16> {
+    sensor_step(code).map(|s| s * if x2 { 100 } else { 50 })
+}
+
 pub fn snap_dpi_for(spec: &ModelSpec, dpi: u16) -> u16 {
     match spec.dpi_encoding {
         DpiEncoding::Paw3311X11 => snap_dpi_x11(dpi),
@@ -203,6 +240,7 @@ pub fn snap_dpi_for(spec: &ModelSpec, dpi: u16) -> u16 {
             (dpi + 25) / 50 * 50
         }
         DpiEncoding::Paw3311V6 => snap_dpi_v6(dpi),
+        DpiEncoding::Paw3311Mini1 => snap_dpi_mini1(dpi),
     }
 }
 
@@ -228,10 +266,23 @@ impl DpiReport {
         self.0[3] != 0
     }
 
+    pub fn angle_snap_for(&self, spec: &ModelSpec) -> bool {
+        if spec.lod_in_byte3 {
+            self.0[6] != 0
+        } else {
+            self.angle_snap()
+        }
+    }
+
+    pub fn lod_high_for(&self, spec: &ModelSpec) -> Option<bool> {
+        spec.lod_in_byte3.then(|| self.0[3] != 0)
+    }
+
     pub fn ripple_control(&self) -> bool {
         self.0[4] != 0
     }
 
+    #[cfg(test)]
     pub fn set_sensor(&mut self, p: &PowerSettings) {
         if let Some(on) = p.angle_snap {
             self.0[3] = u8::from(on);
@@ -243,11 +294,28 @@ impl DpiReport {
     }
 
     pub fn set_sensor_for(&mut self, spec: &ModelSpec, p: &PowerSettings) {
-        self.set_sensor(p);
-        if spec.mirror_angle_snap_byte6 {
-            self.0[6] = self.0[3];
-            put_checksum(&mut self.0, Self::CHECKSUM_AT);
+        if spec.lod_in_byte3 {
+            if let Some(lod) = p.lod_high {
+                self.0[3] = u8::from(lod);
+            }
+            if let Some(on) = p.ripple_control {
+                self.0[4] = u8::from(on);
+            }
+            if let Some(on) = p.angle_snap {
+                self.0[6] = u8::from(on);
+            }
+        } else {
+            if let Some(on) = p.angle_snap {
+                self.0[3] = u8::from(on);
+            }
+            if let Some(on) = p.ripple_control {
+                self.0[4] = u8::from(on);
+            }
+            if spec.mirror_angle_snap_byte6 {
+                self.0[6] = self.0[3];
+            }
         }
+        put_checksum(&mut self.0, Self::CHECKSUM_AT);
     }
 
     #[cfg(test)]
@@ -312,6 +380,9 @@ impl DpiReport {
                 self.0[6] & (1 << slot) != 0,
                 self.0[7] & (1 << slot) != 0,
             ),
+            DpiEncoding::Paw3311Mini1 => {
+                decode_dpi_mini1(self.0[8 + slot], self.0[16 + slot] != 0)
+            }
         }
     }
 
@@ -355,6 +426,13 @@ impl DpiReport {
                 self.0[16 + slot] = u8::from(x2);
                 self.0[6] = if bit6 { self.0[6] | bit } else { self.0[6] & !bit };
                 self.0[7] = if bit7 { self.0[7] | bit } else { self.0[7] & !bit };
+            }
+            DpiEncoding::Paw3311Mini1 => {
+                let (code, x2) = encode_dpi_mini1(dpi)?;
+                self.0[8 + slot] = code;
+                self.0[16 + slot] = u8::from(x2);
+                self.0[6] &= !bit;
+                self.0[7] &= !bit;
             }
         }
         put_checksum(&mut self.0, Self::CHECKSUM_AT);
@@ -432,8 +510,13 @@ impl LightReport {
         self.0[9]
     }
 
+    #[cfg(test)]
     pub fn debounce_ms(&self) -> u8 {
-        self.0[10].saturating_mul(2)
+        self.debounce_ms_for(&crate::driver::oem_1d57::models::SPEC_X11)
+    }
+
+    pub fn debounce_ms_for(&self, spec: &ModelSpec) -> u8 {
+        self.0[10].saturating_mul(spec.debounce_step_ms)
     }
 
     #[cfg(test)]
@@ -456,7 +539,7 @@ impl LightReport {
             0xFF,
             0x00,
             spec.default_sleep_half_min,
-            spec.default_debounce_ms / 2,
+            spec.default_debounce_ms / spec.debounce_step_ms,
             0,
             0,
             0,
@@ -540,7 +623,7 @@ impl LightReport {
     }
 
     pub fn set_power_for(&mut self, spec: &ModelSpec, p: &PowerSettings) -> Result<()> {
-        check_power(p)?;
+        check_power_for(spec, p)?;
         if let Some(min) = p.deep_sleep_minutes {
             self.0[4] = (min & 0xF0) | (self.0[4] & 0x0F);
             self.0[5] = (min << 4) | (self.0[5] & 0x0F);
@@ -549,7 +632,7 @@ impl LightReport {
             self.0[9] = t;
         }
         if let Some(ms) = p.debounce_ms {
-            self.0[10] = ms / 2;
+            self.0[10] = ms / spec.debounce_step_ms;
         }
         self.finish_for(spec);
         Ok(())
@@ -575,6 +658,49 @@ pub fn polling_report(hz: u16) -> Result<[u8; POLLING_LEN]> {
 
 pub fn polling_hz(code: u8) -> Option<u16> {
     POLLING.iter().find(|(_, c)| *c == code).map(|(h, _)| *h)
+}
+
+/// Encode dual-nibble polling rate `((hs_index + 1) << 4) | (usb_index + 1)` for Delux M800 Mini / Mini 2.
+pub fn encode_dual_nibble_polling(usb_hz: u16, hs_hz: u16) -> Result<u8> {
+    let usb_idx = POLLING_8K[..4]
+        .iter()
+        .position(|&h| h == usb_hz)
+        .ok_or_else(|| {
+            MouseError::InvalidArgument(format!(
+                "USB polling rate must be 125, 250, 500 or 1000, got {usb_hz}"
+            ))
+        })?;
+    let hs_idx = POLLING_8K.iter().position(|&h| h == hs_hz).ok_or_else(|| {
+        MouseError::InvalidArgument(format!(
+            "4K/8K polling rate must be 125, 250, 500, 1000, 2000, 4000 or 8000, got {hs_hz}"
+        ))
+    })?;
+    Ok((((hs_idx as u8) + 1) << 4) | ((usb_idx as u8) + 1))
+}
+
+/// Decode dual-nibble polling code into `(usb_hz, hs_hz)`.
+pub fn decode_dual_nibble_polling(code: u8) -> Option<(u16, u16)> {
+    let usb_nib = usize::from(code & 0x0F);
+    let hs_nib = usize::from(code >> 4);
+    if !(1..=4).contains(&usb_nib) || !(1..=7).contains(&hs_nib) {
+        return None;
+    }
+    Some((POLLING_8K[usb_nib - 1], POLLING_8K[hs_nib - 1]))
+}
+
+pub fn polling_report_dual_nibble(usb_hz: u16, hs_hz: u16) -> Result<[u8; POLLING_LEN]> {
+    let code = encode_dual_nibble_polling(usb_hz, hs_hz)?;
+    Ok([
+        REPORT_POLLING,
+        POLLING_LEN as u8,
+        1,
+        code,
+        !code,
+        0,
+        0,
+        0,
+        0,
+    ])
 }
 
 /// Accept a report read from the mouse only if its header and checksum are right.
@@ -655,14 +781,15 @@ pub fn parse_battery_event(
     }
     match spec.battery {
         BatteryEncoding::Percent100 { opcode: expected } if opcode == expected => {
-            // Over cable (and V6 wireless) state 2 means full (100%).
-            if state == 2 && (!wireless || expected == 0x41) {
+            let strict_1_to_100 = expected == 0x41 || spec.model.is_delux();
+            // Over cable (and V6/Delux wireless) state 2 means full (100%).
+            if state == 2 && (!wireless || strict_1_to_100) {
                 return Some(Battery {
                     percent: 100,
                     charging: false,
                 });
             }
-            let valid = if expected == 0x41 {
+            let valid = if strict_1_to_100 {
                 (1..=100).contains(&value)
             } else {
                 value <= 100

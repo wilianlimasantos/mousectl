@@ -1,4 +1,4 @@
-//! Shared OEM `0x1D57` driver for Attack Shark X11, X6 and V6.
+//! Shared OEM `0x1D57` driver for Attack Shark X11/X6/V6 and Delux M800 Mini/1/2 (wired + FA60).
 //!
 //! Transport: HID Feature reports on the collection with Usage Page `0x000B`, Usage `0`, and
 //! asynchronous `0x03` notifications read from the same HID handle.
@@ -8,14 +8,14 @@ pub mod protocol;
 
 use crate::driver::attack_shark_x11_buttons::{self as buttons, ButtonMap};
 use crate::driver::oem_1d57::models::{
-    ModelSpec, OemModel, PID_DONGLE, SPEC_X11, VID,
+    ModelSpec, OemModel, PollingEncoding, PID_DONGLE, SPEC_X11, VID,
 };
 use crate::driver::oem_1d57::protocol::{
-    check_power, extract_model_byte, hex, native_mode_from_name, parse_battery_event,
-    parse_snapshot, parse_write_ack, polling_hz, polling_report, snap_dpi_for, validate_reply,
-    Battery, DpiReport, LightReport, Settings, DPI_LEN, LIGHT_LEN, POLLING, POLLING_LEN,
-    REPORT_BUTTONS, REPORT_CTRL, REPORT_DPI, REPORT_LIGHT, REPORT_POLLING, REPORT_SNAPSHOT,
-    REPORT_VERSION,
+    check_power_for, decode_dual_nibble_polling, extract_model_byte, hex, native_mode_from_name,
+    parse_battery_event, parse_snapshot, parse_write_ack, polling_hz, polling_report,
+    polling_report_dual_nibble, snap_dpi_for, validate_reply, Battery, DpiReport, LightReport,
+    Settings, DPI_LEN, LIGHT_LEN, POLLING, POLLING_LEN, REPORT_BUTTONS, REPORT_CTRL, REPORT_DPI,
+    REPORT_LIGHT, REPORT_POLLING, REPORT_SNAPSHOT, REPORT_VERSION,
 };
 use crate::driver::{
     ButtonAction, DetectedMouse, DeviceInfo, DriverCaps, IdleLightingMode, LightingEffect,
@@ -41,6 +41,9 @@ pub fn set_preferred_model(model: Option<OemModel>) {
         Some(OemModel::X11) => 1,
         Some(OemModel::X6) => 2,
         Some(OemModel::V6) => 3,
+        Some(OemModel::DeluxM800Mini) => 4,
+        Some(OemModel::DeluxM800Mini1) => 5,
+        Some(OemModel::DeluxM800Mini2) => 6,
     };
     PREFERRED_MODEL.store(v, Ordering::Relaxed);
 }
@@ -50,11 +53,14 @@ pub fn preferred_model() -> Option<OemModel> {
         1 => Some(OemModel::X11),
         2 => Some(OemModel::X6),
         3 => Some(OemModel::V6),
+        4 => Some(OemModel::DeluxM800Mini),
+        5 => Some(OemModel::DeluxM800Mini1),
+        6 => Some(OemModel::DeluxM800Mini2),
         _ => None,
     }
 }
 
-fn on_off(on: bool) -> &'static str {
+pub(crate) fn on_off(on: bool) -> &'static str {
     if on {
         "on"
     } else {
@@ -227,11 +233,20 @@ fn report_cache_path(dir: &Path, spec: &ModelSpec) -> PathBuf {
     dir.join(format!("{}-reports.bin", spec.driver_name))
 }
 
+fn default_polling_report(spec: &ModelSpec) -> [u8; POLLING_LEN] {
+    match spec.polling_encoding {
+        PollingEncoding::Standard1K => polling_report(1000).expect("1000 Hz is valid"),
+        PollingEncoding::DualNibble8K => {
+            polling_report_dual_nibble(1000, 1000).expect("1000/1000 Hz is valid")
+        }
+    }
+}
+
 fn default_reports(spec: &ModelSpec) -> (DpiReport, LightReport, [u8; POLLING_LEN]) {
     (
         DpiReport::vendor_default_for(spec),
         LightReport::vendor_default_for(spec),
-        polling_report(1000).expect("1000 Hz is valid"),
+        default_polling_report(spec),
     )
 }
 
@@ -249,11 +264,16 @@ pub(crate) fn load_cached_reports(
     let dpi_slice = &bytes[..DPI_LEN];
     let light_slice = &bytes[DPI_LEN..DPI_LEN + LIGHT_LEN];
     let poll_slice = &bytes[DPI_LEN + LIGHT_LEN..];
+    let poll_valid = match spec.polling_encoding {
+        PollingEncoding::Standard1K => polling_hz(poll_slice[3]).is_some(),
+        PollingEncoding::DualNibble8K => decode_dual_nibble_polling(poll_slice[3]).is_some(),
+    };
     if validate_reply(REPORT_DPI, dpi_slice).is_err()
         || validate_reply(REPORT_LIGHT, light_slice).is_err()
         || poll_slice[0] != REPORT_POLLING
         || usize::from(poll_slice[1]) != POLLING_LEN
         || poll_slice[4] != !poll_slice[3]
+        || !poll_valid
     {
         return default_reports(spec);
     }
@@ -283,13 +303,13 @@ pub(crate) fn save_cached_reports(
     }
 }
 
-fn complete_buttons(report: Result<[u8; buttons::BUTTONS_LEN]>) -> Result<ButtonMap> {
+pub(crate) fn complete_buttons(report: Result<[u8; buttons::BUTTONS_LEN]>) -> Result<ButtonMap> {
     let cached = ButtonMap::load(&ButtonMap::cache_path())?.unwrap_or_else(ButtonMap::factory);
     Ok(ButtonMap::from_report(&report?, &cached))
 }
 
 /// Bring the button cache, which the GUI edits, in line with what the mouse holds.
-fn refresh_cache(map: &ButtonMap) {
+pub(crate) fn refresh_cache(map: &ButtonMap) {
     let path = ButtonMap::cache_path();
     let Ok(cached) = ButtonMap::load(&path) else {
         return;
@@ -312,7 +332,7 @@ fn refresh_cache(map: &ButtonMap) {
 }
 
 /// Keep the first value ever seen for each report, before this program changed it.
-fn backup_once(spec: &ModelSpec, report: &[u8]) {
+pub(crate) fn backup_once(spec: &ModelSpec, report: &[u8]) {
     let dir = crate::profiles::default_config_dir();
     let prefix = if spec.model == OemModel::X11 {
         "x11"
@@ -720,8 +740,14 @@ impl MouseDriver for Oem1d57Driver {
                 "Deep sleep".into(),
                 format!("{} min", light.deep_sleep_minutes()),
             ),
-            ("Debounce".into(), format!("{} ms", light.debounce_ms())),
-            ("Angle snap".into(), on_off(dpi.angle_snap()).into()),
+            (
+                "Debounce".into(),
+                format!("{} ms", light.debounce_ms_for(self.spec)),
+            ),
+            (
+                "Angle snap".into(),
+                on_off(dpi.angle_snap_for(self.spec)).into(),
+            ),
             ("Ripple control".into(), on_off(dpi.ripple_control()).into()),
             ("Button map".into(), button_source.into()),
             (
@@ -736,6 +762,9 @@ impl MouseDriver for Oem1d57Driver {
             ("Raw light report".into(), hex(&light.0)),
             ("Raw polling report".into(), hex(&polling)),
         ];
+        if let Some(lod) = dpi.lod_high_for(self.spec) {
+            extra_details.push(("LOD".into(), if lod { "2 mm (high)" } else { "1 mm (low)" }.into()));
+        }
         if !self.spec.strict_readback {
             extra_details.push((
                 "Settings source".into(),
@@ -755,6 +784,10 @@ impl MouseDriver for Oem1d57Driver {
             extra_details.push(("Firmware".into(), format!("{:02X}{:02X}", v[2], v[3])));
         }
 
+        let polling_rate_hz = match self.spec.polling_encoding {
+            PollingEncoding::Standard1K => polling_hz(polling[3]),
+            PollingEncoding::DualNibble8K => decode_dual_nibble_polling(polling[3]).map(|(usb, _)| usb),
+        };
         let has_led_ui =
             self.spec.caps.supports_free_rgb_color() || self.spec.caps.supports_native_lighting();
         Ok(DeviceInfo {
@@ -768,7 +801,7 @@ impl MouseDriver for Oem1d57Driver {
             active_profile_sector: None,
             onboard_slots: Vec::new(),
             profile_format: None,
-            polling_rate_hz: polling_hz(polling[3]),
+            polling_rate_hz,
             supported_polling_rates: POLLING.iter().map(|(h, _)| *h).collect(),
             current_dpi: dpi.dpi_for(self.spec, dpi.active_slot()),
             dpi_range: (self.spec.dpi_min, self.spec.dpi_max),
@@ -796,9 +829,10 @@ impl MouseDriver for Oem1d57Driver {
             power: Some(PowerSettings {
                 deep_sleep_minutes: Some(light.deep_sleep_minutes()),
                 sleep_half_minutes: Some(light.sleep_half_minutes()),
-                debounce_ms: Some(light.debounce_ms()),
-                angle_snap: Some(dpi.angle_snap()),
+                debounce_ms: Some(light.debounce_ms_for(self.spec)),
+                angle_snap: Some(dpi.angle_snap_for(self.spec)),
                 ripple_control: Some(dpi.ripple_control()),
+                lod_high: dpi.lod_high_for(self.spec),
             }),
             native_led: self.spec.caps.supports_native_lighting().then_some(NativeLedState {
                 mode,
@@ -833,8 +867,16 @@ impl MouseDriver for Oem1d57Driver {
     }
 
     fn set_polling_rate(&mut self, hz: u16) -> Result<()> {
-        let new = polling_report(hz)?;
         let old = self.read_polling()?;
+        let new = match self.spec.polling_encoding {
+            PollingEncoding::Standard1K => polling_report(hz)?,
+            PollingEncoding::DualNibble8K => {
+                let hs_hz = decode_dual_nibble_polling(old[3])
+                    .map(|(_, hs)| hs)
+                    .unwrap_or(1000);
+                polling_report_dual_nibble(hz, hs_hz)?
+            }
+        };
         self.write_config(&old, &new)
     }
 
@@ -962,13 +1004,18 @@ impl MouseDriver for Oem1d57Driver {
             *r = light;
             Ok(())
         })?;
-        self.set_polling_rate(1000)?;
+        let old_poll = self.read_polling()?;
+        let default_poll = default_polling_report(spec);
+        self.write_config(&old_poll, &default_poll)?;
         self.set_button_map(&ButtonMap::factory())
     }
 
     fn set_power(&mut self, settings: &PowerSettings) -> Result<()> {
-        check_power(settings)?;
-        if settings.angle_snap.is_some() || settings.ripple_control.is_some() {
+        check_power_for(self.spec, settings)?;
+        if settings.angle_snap.is_some()
+            || settings.ripple_control.is_some()
+            || settings.lod_high.is_some()
+        {
             self.change_dpi(|r, spec| {
                 r.set_sensor_for(spec, settings);
                 Ok(())

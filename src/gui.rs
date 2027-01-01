@@ -1271,16 +1271,16 @@ impl MouseCtlApp {
             .as_ref()
             .map(|i| i.dpi_range)
             .unwrap_or((200, 8000));
-        let is_vx6 = self
-            .device_info
-            .as_ref()
-            .is_some_and(|i| i.driver == "fantech-vx6");
         let snap = |dpi: u16| -> u16 {
-            if is_vx6 {
-                driver::fantech_vx6::snap_dpi(dpi)
-            } else {
-                dpi
+            if let Some(driver) = self.device_info.as_ref().map(|i| i.driver.as_str()) {
+                if driver::oem_1d57::models::is_oem_driver(driver) {
+                    return driver::oem_1d57::snap_dpi_by_driver(driver, dpi);
+                }
+                if driver == "fantech-vx6" {
+                    return driver::fantech_vx6::snap_dpi(dpi);
+                }
             }
+            dpi
         };
 
         for (i, slot) in self.dpi_slots.iter_mut().enumerate() {
@@ -1802,8 +1802,11 @@ impl MouseCtlApp {
             let key = (m.vendor_id, m.product_id);
             let active = self.selected_vid_pid == Some(key);
             let fantech = m.driver_name == "fantech-vx6";
+            let delux = driver::oem_1d57::models::is_delux_driver(m.driver_name);
             let x11 = driver::oem_1d57::models::is_oem_driver(m.driver_name);
-            let (name, initial, vcol) = if x11 {
+            let (name, initial, vcol) = if delux {
+                (m.model_hint, "D", COLOR_WARN)
+            } else if x11 {
                 (m.model_hint, "X", COLOR_WARN)
             } else if fantech {
                 ("Phantom II VX6", "F", FANTECH_RED)
@@ -2659,9 +2662,16 @@ impl MouseCtlApp {
         }
     }
 
-    /// Sensor switches, debounce and sleep timers of the X11.
+    /// Sensor switches, debounce and sleep timers of Attack Shark / Delux OEM mice.
     fn draw_power_cards(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        let spec = self
+            .device_info
+            .as_ref()
+            .and_then(|i| driver::oem_1d57::models::ModelSpec::from_driver_name(&i.driver));
+        let deb_min = spec.map_or(x11::DEBOUNCE_MIN_MS, |s| s.debounce_min_ms);
+        let deb_max = spec.map_or(x11::DEBOUNCE_MAX_MS, |s| s.debounce_max_ms);
+        let deb_step = spec.map_or(2.0, |s| f64::from(s.debounce_step_ms));
         card(ui, |ui| {
             ui.spacing_mut().interact_size.y = 18.0;
             ui.spacing_mut().button_padding.y = 2.0;
@@ -2671,6 +2681,11 @@ impl MouseCtlApp {
                 for (label, hint, value) in [
                     ("Angle Snap", "Alinha traços quase retos", &mut self.power.angle_snap),
                     ("Ripple Control", "Suaviza tremidas do sensor", &mut self.power.ripple_control),
+                    (
+                        "LOD Alto (2 mm)",
+                        "Distância de levantamento (desligado = 1 mm)",
+                        &mut self.power.lod_high,
+                    ),
                 ] {
                     if let Some(on) = value {
                         changed |= theme::switch(ui, on, label).on_hover_text(hint).changed();
@@ -2688,8 +2703,8 @@ impl MouseCtlApp {
                         ui.end_row();
                     };
                     if let Some(v) = &mut self.power.debounce_ms {
-                        let s = egui::Slider::new(v, x11::DEBOUNCE_MIN_MS..=x11::DEBOUNCE_MAX_MS)
-                            .step_by(2.0)
+                        let s = egui::Slider::new(v, deb_min..=deb_max)
+                            .step_by(deb_step)
                             .suffix(" ms");
                         row(ui, "Debounce", s);
                     }
@@ -4849,7 +4864,7 @@ impl MouseCtlApp {
             let pid = self.selected_vid_pid.map(|(_, p)| p);
             std::thread::spawn(move || {
                 let wait = Duration::from_secs(10);
-                let level = driver::oem_1d57::read_battery(vid, pid, wait);
+                let level = driver::read_oem_battery(vid, pid, wait);
                 let _ = tx.send(WorkerResult::Battery(level.ok().flatten()));
                 repaint.request_repaint();
             });

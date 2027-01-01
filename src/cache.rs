@@ -4,8 +4,9 @@
 //! profile parser reads the settings) plus `cache_*` keys, which that parser ignores. It is only
 //! ever displayed; nothing is written to a mouse from it.
 
-use crate::driver::oem_1d57::models::ModelSpec;
-use crate::driver::oem_1d57::protocol::Battery;
+use crate::driver::delux_m800::PID_DONGLE_4K;
+use crate::driver::oem_1d57::models::{ModelSpec, PollingEncoding};
+use crate::driver::oem_1d57::protocol::{Battery, POLLING_8K};
 use crate::driver::{
     fantech_vx6, DeviceInfo, DriverCaps, LightingEffect, NativeLedState, OnboardProfileConfig,
     OnboardSlotInfo, PowerSettings,
@@ -108,6 +109,7 @@ fn serialize(info: &DeviceInfo, lighting: Option<LightingEffect>, battery: Optio
                 num(p.debounce_ms),
                 flag(p.angle_snap),
                 flag(p.ripple_control),
+                flag(p.lod_high),
             ]
             .join(","),
         );
@@ -178,6 +180,7 @@ fn parse(content: &str) -> Option<Cached> {
             debounce_ms: next(),
             angle_snap: next().map(|v| v != 0),
             ripple_control: next().map(|v| v != 0),
+            lod_high: next().map(|v| v != 0),
         }
     });
     let onboard_slots = values("slot")
@@ -201,11 +204,18 @@ fn parse(content: &str) -> Option<Cached> {
         })
     });
 
-    let supported_polling_rates = vec![125, 250, 500, 1000];
+    let pid: u16 = one("pid")?.parse().ok()?;
+    let supported_polling_rates = if pid == PID_DONGLE_4K
+        && oem_spec.is_some_and(|s| s.polling_encoding == PollingEncoding::DualNibble8K)
+    {
+        POLLING_8K.to_vec()
+    } else {
+        vec![125, 250, 500, 1000]
+    };
     let info = DeviceInfo {
         product_name: one("product")?.to_string(),
         vendor_id: one("vid")?.parse().ok()?,
-        product_id: one("pid")?.parse().ok()?,
+        product_id: pid,
         serial: None,
         hid_path: String::new(),
         onboard_mode: one("onboard").map(|v| v == "true"),
@@ -293,6 +303,24 @@ mod tests {
         let v6_again = parse(&serialize(&v6.info, None, v6.battery)).unwrap();
         assert_eq!(v6_again.info.dpi_stages, [800, 25000]);
         assert_eq!(v6_again.battery.unwrap().percent, 95);
+    }
+
+    #[test]
+    fn delux_m800_state_round_trips() {
+        let text = "[[profiles]]\nname = \"c\"\npolling_rate_hz = 8000\ndpi_stages = [800, 26000]\n\
+                    default_dpi_index = 1\nrgb_mode = \"off\"\nrgb_color = \"#000000\"\n\
+                    cache_driver = delux-m800-mini\ncache_product = Delux M800 Mini\ncache_vid = 7511\n\
+                    cache_pid = 64101\ncache_power = 10,1,3,1,1,1\ncache_battery = 88,0\n";
+        let m800 = parse(text).unwrap();
+        assert_eq!(m800.info.supported_polling_rates, [125, 250, 500, 1000, 2000, 4000, 8000]);
+        assert!(!m800.info.caps.supports_free_rgb_color());
+        assert!(!m800.info.caps.supports_native_lighting());
+        assert_eq!(m800.info.power.unwrap().debounce_ms, Some(3));
+        assert_eq!(m800.info.power.unwrap().lod_high, Some(true));
+        let again = parse(&serialize(&m800.info, None, m800.battery)).unwrap();
+        assert_eq!(again.info.polling_rate_hz, Some(8000));
+        assert_eq!(again.info.power, m800.info.power);
+        assert_eq!(again.battery.unwrap().percent, 88);
     }
 
     #[test]

@@ -26,7 +26,7 @@ const UDEV_RULES: &str = include_str!("../data/70-mousectl.rules");
 )]
 struct Cli {
     /// Select which connected mouse to talk to: `vid:pid` (e.g. 30fa:1040), a driver alias
-    /// (`g203`, `vx6`, `x11`, `x6`, `v6`) or `#N` (N-th entry of `mousectl list`). Default: first supported mouse.
+    /// (`g203`, `vx6`, `x11`, `x6`, `v6`, `m800`, `m800-1`, `m800-2`) or `#N` (N-th entry of `mousectl list`). Default: first supported mouse.
     #[arg(long, global = true, value_name = "SELECTOR")]
     device: Option<String>,
 
@@ -98,7 +98,7 @@ enum Commands {
 
     /// Configure USB polling rate (Hz) directly in onboard memory
     Rate {
-        /// Polling rate in Hz (125, 250, 500, 1000)
+        /// Polling rate in Hz (125..=1000, or up to 8000 on Delux M800 Mini / Mini 2 via 4K/8K dongle)
         hz: u16,
     },
 
@@ -112,7 +112,7 @@ enum Commands {
         no_persist: bool,
     },
 
-    /// Sleep timers and button debounce (Attack Shark X11)
+    /// Sleep timers and button debounce (Attack Shark / Delux OEM)
     Power {
         /// Sleep time in minutes (0.5..=30, steps of 0.5)
         #[arg(long)]
@@ -120,12 +120,12 @@ enum Commands {
         /// Deep sleep time in minutes (1..=60)
         #[arg(long)]
         deep_sleep: Option<u8>,
-        /// Button debounce in milliseconds (4..=50, even)
+        /// Button debounce in milliseconds (4..=50 even on Attack Shark, 1..=50 on Delux M800)
         #[arg(long)]
         debounce: Option<u8>,
     },
 
-    /// Sensor switches (Attack Shark X11)
+    /// Sensor switches (Attack Shark / Delux OEM)
     Sensor {
         /// Straighten nearly straight movements
         #[arg(long)]
@@ -133,6 +133,9 @@ enum Commands {
         /// Smooth sensor jitter
         #[arg(long)]
         ripple: Option<Switch>,
+        /// Lift-off distance: on = 2 mm (high), off = 1 mm (low) (Delux M800 Mini / Mini 2)
+        #[arg(long)]
+        lod: Option<Switch>,
     },
 
     /// Restore the vendor app's defaults: DPI, lighting, timers, polling and buttons (X11)
@@ -551,16 +554,21 @@ fn run(mut cli: Cli) -> Result<()> {
             println!("Saved power settings to the mouse.");
             Ok(())
         }
-        Commands::Sensor { angle_snap, ripple } => {
-            if angle_snap.is_none() && ripple.is_none() {
+        Commands::Sensor {
+            angle_snap,
+            ripple,
+            lod,
+        } => {
+            if angle_snap.is_none() && ripple.is_none() && lod.is_none() {
                 return Err(MouseError::InvalidArgument(
-                    "give at least one of --angle-snap, --ripple".into(),
+                    "give at least one of --angle-snap, --ripple, --lod".into(),
                 ));
             }
             let mut mouse = driver::open_mouse(cli.vid, cli.pid)?;
             mouse.set_power(&PowerSettings {
                 angle_snap: angle_snap.map(|s| matches!(s, Switch::On)),
                 ripple_control: ripple.map(|s| matches!(s, Switch::On)),
+                lod_high: lod.map(|s| matches!(s, Switch::On)),
                 ..Default::default()
             })?;
             println!("Saved sensor settings to the mouse.");
@@ -580,7 +588,7 @@ fn run(mut cli: Cli) -> Result<()> {
         Commands::Buttons { action } => run_buttons(cli.vid, cli.pid, action),
         Commands::Battery { timeout } => {
             let wait = std::time::Duration::from_secs(timeout.min(600));
-            match driver::oem_1d57::read_battery(cli.vid, cli.pid, wait)? {
+            match driver::read_oem_battery(cli.vid, cli.pid, wait)? {
                 Some(b) => {
                     let state = if b.charging { " (charging)" } else { "" };
                     println!("Battery: {}%{state}", b.percent);
