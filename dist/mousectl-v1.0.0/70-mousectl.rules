@@ -1,0 +1,51 @@
+# mousectl udev rules - allow non-root HID++ access to supported gaming mice and restore RGB on plug-in
+# Install:
+#   sudo install -m 644 data/70-mousectl.rules /etc/udev/rules.d/70-mousectl.rules
+#   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usb --subsystem-match=hidraw --action=change
+# (or simply run ./install.sh)
+#
+# NOTE on udev semantics: every ATTRS{}/KERNELS{}/SUBSYSTEMS{} key of ONE rule must match the SAME
+# parent device. idVendor/idProduct live on the usb *device*, bInterfaceNumber on the usb
+# *interface*, so they can never be combined in a single rule (such a rule silently never fires).
+# The interface is therefore selected with DEVPATH (not a parent key), which can be combined freely.
+
+# Logitech G102/G203 Prodigy (VID 0x046d, PID 0xc084)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c084", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c084", MODE="0666", TAG+="uaccess"
+
+# Logitech G102/G203 LIGHTSYNC (VID 0x046d, PID 0xc092)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c092", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c092", MODE="0666", TAG+="uaccess"
+
+# Never let the kernel autosuspend the mouse: a suspend/resume cycle resets the MCU and wipes the
+# RAM-only 3-Zone (0x8081) colours.
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="046d", ATTR{idProduct}=="c092", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="046d", ATTR{idProduct}=="c084", TEST=="power/control", ATTR{power/control}="on"
+
+# Restore the last saved profile ONCE per plug-in, on the HID++ interface (bInterfaceNumber 01 ->
+# DEVPATH ".../<bus>:1.1/..."; interface 00 is the plain mouse and must not trigger anything).
+# No `sleep`: `mousectl --restore-last` retries every 100 ms until the firmware answers (~0.2 s total).
+# `--guard` keeps one lightweight process alive that re-applies the RAM-only 3-Zone overlay if the
+# firmware drops it (system resume, MCU reset). systemd-run --no-block keeps it out of the udev worker.
+ACTION=="add", SUBSYSTEM=="hidraw", DEVPATH=="*:1.1/*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c092", RUN+="/usr/bin/systemd-run --no-block --collect --description=mousectl-restore /usr/local/bin/mousectl --restore-last --guard"
+ACTION=="add", SUBSYSTEM=="hidraw", DEVPATH=="*:1.1/*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c084", RUN+="/usr/bin/systemd-run --no-block --collect --description=mousectl-restore /usr/local/bin/mousectl --restore-last --guard"
+
+# Fantech Phantom II VX6 ("Instant" chip, VID 0x30fa, PID 0x1040): vendor feature report ID 7 lives on
+# interface 1 (hidraw "control" node). Same permissions + no autosuspend; nothing to restore on plug-in
+# (the mouse keeps its own onboard memory).
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1040", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1040", MODE="0666", TAG+="uaccess"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="30fa", ATTR{idProduct}=="1040", TEST=="power/control", ATTR{power/control}="on"
+
+# Attack Shark X11 (USB cable 1d57:fa55, 2.4 GHz receiver 1d57:fa60): vendor feature reports on the
+# hidraw node with Usage Page 0x000B. The settings live in the mouse, nothing to restore on plug-in.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa55", MODE="0666", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa55", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60", MODE="0666", TAG+="uaccess"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="1d57", ATTR{idProduct}=="fa60", TEST=="power/control", ATTR{power/control}="on"
+
+# Attack Shark X11 over Bluetooth ("X11 mouse 1/2"). The ID comes from the vendor app and is NOT yet
+# confirmed on a mouse, and mousectl does not talk Bluetooth yet. A Bluetooth HID device has no usb
+# parent (no idVendor/idProduct attributes), so it is matched by its HID name, bus 0005.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:0055.*", MODE="0666", TAG+="uaccess"
