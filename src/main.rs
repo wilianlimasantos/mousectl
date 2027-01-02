@@ -22,7 +22,7 @@ const UDEV_RULES: &str = include_str!("../data/70-mousectl.rules");
 #[command(
     name = "mousectl",
     version,
-    about = "Modular Linux CLI & GUI for gaming mice onboard memory (Logitech G203 HID++ 2.0, Fantech Phantom II VX6, Attack Shark X11)"
+    about = "Modular Linux CLI & GUI for gaming mice onboard memory (Logitech G203 HID++ 2.0, Fantech Phantom II VX6, Attack Shark X11; experimental: Attack Shark X6/V6, Delux M800 Mini/1/2, Logitech HERO/LIGHTSPEED)"
 )]
 struct Cli {
     /// Select which connected mouse to talk to: `vid:pid` (e.g. 30fa:1040), a driver alias
@@ -276,7 +276,7 @@ fn snapshot_last_profile(
 ) {
     // `last_profile.toml` is the Logitech 0x8100/0x8081 restore snapshot; never overwrite it with
     // another vendor's device.
-    if mouse.driver_name() != "logitech-g203" {
+    if !driver::logitech_hidpp::is_logitech_driver(mouse.driver_name()) {
         return;
     }
     let Ok(info) = mouse.info() else {
@@ -409,6 +409,10 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             if let Some(rgb) = &info.lighting_summary {
                 println!("RGB Lighting:   {rgb}");
+            }
+            if let Some(b) = info.battery {
+                let state = if b.charging { " (charging)" } else { "" };
+                println!("Battery:        {}%{state}", b.percent);
             }
             if !info.extra_details.is_empty() {
                 println!("Details:");
@@ -588,7 +592,7 @@ fn run(mut cli: Cli) -> Result<()> {
         Commands::Buttons { action } => run_buttons(cli.vid, cli.pid, action),
         Commands::Battery { timeout } => {
             let wait = std::time::Duration::from_secs(timeout.min(600));
-            match driver::read_oem_battery(cli.vid, cli.pid, wait)? {
+            match driver::read_battery(cli.vid, cli.pid, wait)? {
                 Some(b) => {
                     let state = if b.charging { " (charging)" } else { "" };
                     println!("Battery: {}%{state}", b.percent);

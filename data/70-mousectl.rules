@@ -1,6 +1,6 @@
-# mousectl udev rules - allow non-root HID++ access to supported gaming mice and restore RGB on plug-in
+# mousectl udev rules - allow non-root HID access to supported gaming mice and restore RGB on plug-in
 # Install:
-#   sudo install -m 644 data/70-mousectl.rules /etc/udev/rules.d/70-mousectl.rules
+#   sudo install -Dm644 data/70-mousectl.rules /etc/udev/rules.d/70-mousectl.rules
 #   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usb --subsystem-match=hidraw --action=change
 # (or simply run ./install.sh)
 #
@@ -9,18 +9,29 @@
 # *interface*, so they can never be combined in a single rule (such a rule silently never fires).
 # The interface is therefore selected with DEVPATH (not a parent key), which can be combined freely.
 
-# Logitech G102/G203 Prodigy (VID 0x046d, PID 0xc084)
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c084", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c084", MODE="0666", TAG+="uaccess"
+# Logitech (VID 0x046d: G102/G203, HERO wired, LIGHTSPEED receivers)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", MODE="0666", TAG+="uaccess"
 
-# Logitech G102/G203 LIGHTSYNC (VID 0x046d, PID 0xc092)
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c092", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c092", MODE="0666", TAG+="uaccess"
+# Attack Shark / Delux OEM (VID 0x1d57: X11, X6, V6, M800 Mini/1/2 wired & 2.4 GHz receivers)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", MODE="0666", TAG+="uaccess"
 
-# Never let the kernel autosuspend the mouse: a suspend/resume cycle resets the MCU and wipes the
-# RAM-only 3-Zone (0x8081) colours.
+# Fantech Phantom II VX6 ("Instant" chip, VID 0x30fa)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="30fa", MODE="0666", TAG+="uaccess"
+
+# Attack Shark / Delux OEM over Bluetooth (HID bus 0005, VID 045E; no usb parent)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:*", MODE="0666", TAG+="uaccess"
+
+# Never let the kernel autosuspend supported mice/receivers: a suspend/resume cycle resets the
+# G203 MCU and wipes the RAM-only 3-Zone (0x8081) colours.
 ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="046d", ATTR{idProduct}=="c092", TEST=="power/control", ATTR{power/control}="on"
 ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="046d", ATTR{idProduct}=="c084", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="046d", ATTR{idProduct}=="c539|c53a|c53d|c53f|c541|c545|c547|c54d", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="30fa", ATTR{idProduct}=="1040", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="1d57", ATTR{idProduct}=="fa60", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="1d57", ATTR{idProduct}=="fa65", TEST=="power/control", ATTR{power/control}="on"
 
 # Restore the last saved profile ONCE per plug-in, on the HID++ interface (bInterfaceNumber 01 ->
 # DEVPATH ".../<bus>:1.1/..."; interface 00 is the plain mouse and must not trigger anything).
@@ -29,47 +40,3 @@ ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="046d", ATTR{idProduct}=="c084"
 # firmware drops it (system resume, MCU reset). systemd-run --no-block keeps it out of the udev worker.
 ACTION=="add", SUBSYSTEM=="hidraw", DEVPATH=="*:1.1/*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c092", RUN+="/usr/bin/systemd-run --no-block --collect --description=mousectl-restore /usr/local/bin/mousectl --restore-last --guard"
 ACTION=="add", SUBSYSTEM=="hidraw", DEVPATH=="*:1.1/*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c084", RUN+="/usr/bin/systemd-run --no-block --collect --description=mousectl-restore /usr/local/bin/mousectl --restore-last --guard"
-
-# Fantech Phantom II VX6 ("Instant" chip, VID 0x30fa, PID 0x1040): vendor feature report ID 7 lives on
-# interface 1 (hidraw "control" node). Same permissions + no autosuspend; nothing to restore on plug-in
-# (the mouse keeps its own onboard memory).
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1040", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1040", MODE="0666", TAG+="uaccess"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="30fa", ATTR{idProduct}=="1040", TEST=="power/control", ATTR{power/control}="on"
-
-# Attack Shark OEM 1D57 (X11 cable 1d57:fa55, X6 cable 1d57:fa61, V6 cable 1d57:2224, shared 2.4 GHz
-# receiver 1d57:fa60): vendor feature reports on the hidraw node with Usage Page 0x000B.
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa55", MODE="0666", TAG+="uaccess"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa61", MODE="0666", TAG+="uaccess"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="2224", MODE="0666", TAG+="uaccess"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa55", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa61", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="2224", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60", MODE="0666", TAG+="uaccess"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="1d57", ATTR{idProduct}=="fa60", TEST=="power/control", ATTR{power/control}="on"
-
-# Attack Shark over Bluetooth (X11 045E:0055, X6 045E:0040, V6 045E:0224). The IDs come from the
-# vendor apps and are NOT yet confirmed on Linux (mousectl does not talk Bluetooth yet). A Bluetooth
-# HID device has no usb parent (no idVendor/idProduct attributes), so it is matched by its HID name,
-# bus 0005.
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:0055.*", MODE="0666", TAG+="uaccess"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:0040.*", MODE="0666", TAG+="uaccess"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:0224.*", MODE="0666", TAG+="uaccess"
-
-# Delux M800 Mini / Mini 1 / Mini 2 OEM 1D57 (wired 1d57:fa29 / fa2a / fa2b, shared 1K receiver
-# 1d57:fa60 covered above, 4K/8K receiver 1d57:fa65).
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa29", MODE="0666", TAG+="uaccess"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa2a", MODE="0666", TAG+="uaccess"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa2b", MODE="0666", TAG+="uaccess"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa65", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa29", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa2a", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa2b", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa65", MODE="0666", TAG+="uaccess"
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="1d57", ATTR{idProduct}=="fa65", TEST=="power/control", ATTR{power/control}="on"
-
-# Delux M800 Mini / Mini 1 / Mini 2 over Bluetooth (045E:0029 / 002A / 002B, not yet confirmed on Linux).
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:0029.*", MODE="0666", TAG+="uaccess"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:002A.*", MODE="0666", TAG+="uaccess"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:045E:002B.*", MODE="0666", TAG+="uaccess"

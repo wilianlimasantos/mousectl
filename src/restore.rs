@@ -64,21 +64,23 @@ pub fn flash_matches_config(info: &DeviceInfo, config: &OnboardProfileConfig) ->
     if info.dpi_shift_index != Some(config.dpi_shift_index) {
         return false;
     }
-    let expected_flash_lighting = match config.lighting {
-        LightingEffect::ThreeZone {
-            left,
-            center,
-            right,
-        } => LightingEffect::Fixed {
-            color: three_zone_primary_color(left, center, right),
-        },
-        other => other,
-    };
-    if info.lighting_effect != Some(expected_flash_lighting) {
-        return false;
-    }
-    if info.idle_lighting != config.idle_lighting {
-        return false;
+    if info.caps.supports_free_rgb_color() {
+        let expected_flash_lighting = match config.lighting {
+            LightingEffect::ThreeZone {
+                left,
+                center,
+                right,
+            } => LightingEffect::Fixed {
+                color: three_zone_primary_color(left, center, right),
+            },
+            other => other,
+        };
+        if info.lighting_effect != Some(expected_flash_lighting) {
+            return false;
+        }
+        if info.idle_lighting != config.idle_lighting {
+            return false;
+        }
     }
     if let Some(btns) = &config.buttons {
         if &info.buttons != btns {
@@ -99,8 +101,8 @@ fn restore_once(
     config: &OnboardProfileConfig,
 ) -> Result<()> {
     let mut mouse = driver::open_mouse(opts.vid, opts.pid)?;
-    // The saved profile is a Logitech snapshot; never push it to an Attack Shark OEM mouse.
-    if crate::driver::oem_1d57::models::is_oem_driver(mouse.driver_name()) {
+    // The saved profile is a Logitech snapshot; never push it to another vendor's device.
+    if !crate::driver::logitech_hidpp::is_logitech_driver(mouse.driver_name()) {
         return Err(crate::error::MouseError::DeviceNotFound);
     }
     mouse.set_request_timeout(RESTORE_REQUEST_TIMEOUT_MS);

@@ -29,8 +29,18 @@ pub fn hz_to_report_rate_byte(hz: u16) -> Result<u8> {
         250 => Ok(4),
         125 => Ok(8),
         _ => Err(MouseError::InvalidArgument(format!(
-            "Unsupported G203 polling rate {hz} Hz (supported: 125, 250, 500, 1000)"
+            "Unsupported Logitech polling rate {hz} Hz (supported: 125, 250, 500, 1000)"
         ))),
+    }
+}
+
+/// Convert Hz (`125..=8000`) into the onboard profile sector report-rate byte (ms).
+/// High-rate devices (`2000/4000/8000 Hz`) store `1` (1 ms base) in the legacy profile byte
+/// while `0x8061` (`ExtendedAdjustableReportRate`) programs the sub-millisecond rate.
+pub fn hz_to_onboard_rate_byte(hz: u16) -> Result<u8> {
+    match hz {
+        2000 | 4000 | 8000 => Ok(1),
+        _ => hz_to_report_rate_byte(hz),
     }
 }
 
@@ -298,7 +308,7 @@ impl OnboardProfileSector {
     }
 
     pub fn set_report_rate_hz(&mut self, hz: u16) -> Result<()> {
-        let rate_byte = hz_to_report_rate_byte(hz)?;
+        let rate_byte = hz_to_onboard_rate_byte(hz)?;
         if self.format <= FORMAT_HOST_LAYER {
             self.bytes[0x00] = rate_byte;
         } else {

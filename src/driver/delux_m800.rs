@@ -508,6 +508,7 @@ impl MouseDriver for Delux4kDriver {
                 lod_high: dpi.lod_high_for(self.spec),
             }),
             native_led: None,
+            battery: None,
         })
     }
 

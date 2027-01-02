@@ -12,17 +12,12 @@ pub const PID_M800_MINI_WIRED: u16 = 0xFA29;
 pub const PID_M800_MINI_1_WIRED: u16 = 0xFA2A;
 pub const PID_M800_MINI_2_WIRED: u16 = 0xFA2B;
 
-#[allow(dead_code)]
 pub const BT_VID: u16 = 0x045E;
-#[allow(dead_code)]
+pub const BT_PID_X11: u16 = 0x0055;
 pub const BT_PID_X6: u16 = 0x0040;
-#[allow(dead_code)]
 pub const BT_PID_V6: u16 = 0x0224;
-#[allow(dead_code)]
 pub const BT_PID_M800_MINI: u16 = 0x0029;
-#[allow(dead_code)]
 pub const BT_PID_M800_MINI_1: u16 = 0x002A;
-#[allow(dead_code)]
 pub const BT_PID_M800_MINI_2: u16 = 0x002B;
 
 pub const DRIVER_X11: &str = "attackshark-x11";
@@ -79,6 +74,26 @@ pub enum OemModel {
 }
 
 impl OemModel {
+    pub const ALL: [Self; 6] = [
+        Self::X11,
+        Self::X6,
+        Self::V6,
+        Self::DeluxM800Mini,
+        Self::DeluxM800Mini1,
+        Self::DeluxM800Mini2,
+    ];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::X11 => "X11",
+            Self::X6 => "X6",
+            Self::V6 => "V6",
+            Self::DeluxM800Mini => "M800 Mini",
+            Self::DeluxM800Mini1 => "Mini 1",
+            Self::DeluxM800Mini2 => "Mini 2",
+        }
+    }
+
     pub const fn is_delux(self) -> bool {
         matches!(
             self,
@@ -121,7 +136,6 @@ pub struct ModelSpec {
     pub driver_name: &'static str,
     pub display_name: &'static str,
     pub wired_pid: u16,
-    #[allow(dead_code)]
     pub bt_pid: Option<u16>,
     pub model_byte: u8,
     pub dpi_encoding: DpiEncoding,
@@ -171,6 +185,8 @@ pub const X11_CAPS: DriverCaps = DriverCaps {
     native_led_modes: X11_LED_MODES,
     native_speed_max: 5,
     native_brightness_max: 8,
+    battery: true,
+    onboard_profiles: false,
 };
 
 pub const X6_CAPS: DriverCaps = DriverCaps {
@@ -187,6 +203,8 @@ pub const X6_CAPS: DriverCaps = DriverCaps {
     native_led_modes: X6_LED_MODES,
     native_speed_max: 8,
     native_brightness_max: 8,
+    battery: true,
+    onboard_profiles: false,
 };
 
 pub const V6_CAPS: DriverCaps = DriverCaps {
@@ -203,6 +221,8 @@ pub const V6_CAPS: DriverCaps = DriverCaps {
     native_led_modes: &[],
     native_speed_max: 0,
     native_brightness_max: 0,
+    battery: true,
+    onboard_profiles: false,
 };
 
 pub const DELUX_M800_CAPS: DriverCaps = V6_CAPS;
@@ -212,7 +232,7 @@ pub const SPEC_X11: ModelSpec = ModelSpec {
     driver_name: DRIVER_X11,
     display_name: "Attack Shark X11",
     wired_pid: PID_X11_WIRED,
-    bt_pid: None,
+    bt_pid: Some(BT_PID_X11),
     model_byte: MODEL_BYTE_X11,
     dpi_encoding: DpiEncoding::Paw3311X11,
     dpi_min: 50,
@@ -422,6 +442,10 @@ impl ModelSpec {
 
     pub fn from_wired_pid(pid: u16) -> Option<&'static Self> {
         ALL_SPECS.into_iter().find(|s| s.wired_pid == pid)
+    }
+
+    pub fn from_bt_pid(pid: u16) -> Option<&'static Self> {
+        ALL_SPECS.into_iter().find(|s| s.bt_pid == Some(pid))
     }
 
     pub fn from_model_byte(byte: u8) -> Option<&'static Self> {

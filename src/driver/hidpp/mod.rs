@@ -1,5 +1,6 @@
 pub mod features;
 pub mod profile;
+pub mod receiver;
 
 use crate::error::{hidpp_error_message, MouseError, Result};
 use hidapi::{HidApi, HidDevice};
@@ -21,6 +22,11 @@ pub const REPORT_LEN_LONG: usize = 20;
 
 /// Direct-wired USB HID++ 2.0 device index.
 pub const DEVICE_INDEX_WIRED: u8 = 0xFF;
+/// Receiver-addressed device index (`0xFF` talks to the dongle itself).
+#[allow(dead_code)]
+pub const DEVICE_INDEX_RECEIVER: u8 = 0xFF;
+/// Paired wireless device indices routed through a LIGHTSPEED / Unifying receiver.
+pub const RECEIVER_SLOTS: std::ops::RangeInclusive<u8> = 1..=6;
 
 
 /// Default HID++ request timeout (3000 ms, matching `local_a0 = 3000` in `logi_nethidppio.dll`).
@@ -40,6 +46,8 @@ fn pick_sw_id() -> u8 {
 
 /// HID++ 2.0 error report marker byte (`resp[2] == 0xFF`, verified in `hidpp_v2_request_vt0_2` @ `0x180115f30`).
 pub const HIDPP_V2_ERROR_MARKER: u8 = 0xFF;
+/// HID++ 1.0 receiver error report marker byte (`resp[2] == 0x8F`, used when a paired slot is offline/busy).
+pub const HIDPP_V1_ERROR_MARKER: u8 = 0x8F;
 
 /// Feature descriptor returned by IRoot (`0x0000`) func 0.
 #[derive(Debug, Clone, Copy)]
@@ -66,7 +74,8 @@ pub struct HidppTransport {
 }
 
 impl HidppTransport {
-    /// Open a Logitech HID++ 2.0 interface (Usage Page `0xFF00`).
+    /// Open a Logitech HID++ 2.0 interface (Usage Page `0xFF00`) targeting wired `0xFF`.
+    #[allow(dead_code)]
     pub fn open(
         api: &HidApi,
         vendor_id: u16,
@@ -75,6 +84,27 @@ impl HidppTransport {
         product_name: String,
         serial: Option<String>,
     ) -> Result<Self> {
+        Self::open_with_index(
+            api,
+            vendor_id,
+            product_id,
+            path,
+            product_name,
+            serial,
+            DEVICE_INDEX_WIRED,
+        )
+    }
+
+    /// Open a Logitech HID++ 2.0 interface with an explicit target `dev_index` (`0xFF` or `1..=6`).
+    pub fn open_with_index(
+        api: &HidApi,
+        vendor_id: u16,
+        product_id: u16,
+        path: &str,
+        product_name: String,
+        serial: Option<String>,
+        dev_index: u8,
+    ) -> Result<Self> {
         let c_path = std::ffi::CString::new(path)
             .map_err(|_| MouseError::InvalidArgument(format!("Invalid HID path: {path}")))?;
         let device = api
@@ -82,7 +112,7 @@ impl HidppTransport {
             .map_err(|source| crate::driver::open_error(vendor_id, product_id, path, source))?;
         Ok(Self {
             device,
-            dev_index: DEVICE_INDEX_WIRED,
+            dev_index,
             sw_id: pick_sw_id(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             feature_cache: HashMap::new(),
@@ -94,6 +124,26 @@ impl HidppTransport {
         })
     }
 
+    pub fn dev_index(&self) -> u8 {
+        self.dev_index
+    }
+
+    pub fn is_wireless_slot(&self) -> bool {
+        RECEIVER_SLOTS.contains(&self.dev_index)
+    }
+
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+    }
+
+    /// Switch target `dev_index` (e.g. probing `1..=6` on a receiver), clearing cached feature indices.
+    pub fn set_dev_index(&mut self, dev_index: u8) {
+        if self.dev_index != dev_index {
+            self.dev_index = dev_index;
+            self.feature_cache.clear();
+        }
+    }
+
     /// Override the per-request timeout (default 3000 ms). `--restore-last` uses a short timeout so a
     /// mouse that is still booting after USB plug-in is retried quickly instead of blocking for 3 s.
     pub fn set_timeout_ms(&mut self, ms: u64) {
@@ -103,7 +153,7 @@ impl HidppTransport {
     /// Build a framed HID++ 2.0 report packet, matching `hidpp_hid_device_vt4_1` (`0x18014b510`)
     /// and `hidpp_v2_request` ctor (`0x180115e00`):
     /// - Byte 0: Report ID (`0x10` if `params.len() <= 3` and `!force_long`, else `0x11`)
-    /// - Byte 1: `dev_index` (`0xFF` for wired G203)
+    /// - Byte 1: `dev_index` (`0xFF` for wired, `1..=6` for receiver slots)
     /// - Byte 2: `feature_idx`
     /// - Byte 3: `(func_id << 4) | (sw_id & 0x0F)`
     /// - Bytes 4..: `params` zero-padded to 7 bytes (short) or 20 bytes (long).
@@ -134,6 +184,65 @@ impl HidppTransport {
         buf[3] = ((func_id & 0x0F) << 4) | (sw_id & 0x0F);
         buf[4..4 + params.len()].copy_from_slice(params);
         Ok(buf)
+    }
+
+    /// Parse a raw HID++ 2.0/1.0 input report against the expected `(dev_index, feature_idx, func_sw)`.
+    /// Returns `None` for notifications or packets addressed to another receiver slot/software ID.
+    pub fn parse_response_frame(
+        read_buf: &[u8],
+        expected_dev_index: u8,
+        expected_feature_idx: u8,
+        expected_func_sw: u8,
+    ) -> Option<Result<Vec<u8>>> {
+        if read_buf.len() < 6 {
+            return None;
+        }
+        let report_id = read_buf[0];
+        if report_id != REPORT_ID_SHORT && report_id != REPORT_ID_LONG {
+            return None;
+        }
+        if read_buf[1] != expected_dev_index {
+            return None;
+        }
+
+        let func_id = expected_func_sw >> 4;
+
+        // Normal response: [report_id, dev_idx, feat_idx, (func<<4)|sw_id, data...]
+        if read_buf[2] == expected_feature_idx && read_buf[3] == expected_func_sw {
+            return Some(Ok(read_buf[4..].to_vec()));
+        }
+
+        // HID++ 2.0 error response: [report_id, dev_idx, 0xFF, feat_idx, (func<<4)|sw_id, err_code, ...]
+        if read_buf[2] == HIDPP_V2_ERROR_MARKER
+            && read_buf[3] == expected_feature_idx
+            && read_buf[4] == expected_func_sw
+        {
+            let code = read_buf[5];
+            return Some(Err(MouseError::HidppDeviceError {
+                feature_idx: expected_feature_idx,
+                func_id,
+                code,
+                message: hidpp_error_message(code),
+            }));
+        }
+
+        // HID++ 1.0 receiver error response for paired slots `1..=6` (e.g. device offline/asleep):
+        // [report_id, dev_idx, 0x8F, feat_idx, (func<<4)|sw_id, err_code, ...]
+        if RECEIVER_SLOTS.contains(&expected_dev_index)
+            && read_buf[2] == HIDPP_V1_ERROR_MARKER
+            && read_buf[3] == expected_feature_idx
+            && read_buf[4] == expected_func_sw
+        {
+            let code = read_buf[5];
+            return Some(Err(MouseError::HidppDeviceError {
+                feature_idx: expected_feature_idx,
+                func_id,
+                code,
+                message: hidpp_error_message(code),
+            }));
+        }
+
+        None
     }
 
     /// Send a HID++ 2.0 request and wait for the matching response payload (bytes `[4..]`).
@@ -169,37 +278,15 @@ impl HidppTransport {
             }
             let remaining_ms = (deadline - now).as_millis().min(250) as i32;
             let n = self.device.read_timeout(&mut read_buf, remaining_ms)?;
-            if n < 6 {
-                continue;
+            if let Some(result) = Self::parse_response_frame(
+                &read_buf[..n],
+                self.dev_index,
+                feature_idx,
+                expected_func_sw,
+            ) {
+                return result;
             }
-            let report_id = read_buf[0];
-            if report_id != REPORT_ID_SHORT && report_id != REPORT_ID_LONG {
-                continue;
-            }
-            if read_buf[1] != self.dev_index {
-                continue;
-            }
-
-            // Match response format verified in `hidpp_v2_request_vt0_2` (`0x180115f30`):
-            // Normal response: [report_id, dev_idx, feat_idx, (func<<4)|sw_id, data...]
-            if read_buf[2] == feature_idx && read_buf[3] == expected_func_sw {
-                return Ok(read_buf[4..n].to_vec());
-            }
-
-            // Error response: [report_id, dev_idx, 0xFF, feat_idx, (func<<4)|sw_id, err_code, ...]
-            if read_buf[2] == HIDPP_V2_ERROR_MARKER
-                && read_buf[3] == feature_idx
-                && read_buf[4] == expected_func_sw
-            {
-                let code = read_buf[5];
-                return Err(MouseError::HidppDeviceError {
-                    feature_idx,
-                    func_id,
-                    code,
-                    message: hidpp_error_message(code),
-                });
-            }
-            // Ignore asynchronous device notifications (e.g., DPI button press) while waiting.
+            // Ignore asynchronous device notifications (e.g., DPI button press) or other slots while waiting.
         }
     }
 
@@ -265,6 +352,10 @@ mod tests {
             .expect("short packet");
         assert_eq!(short, vec![0x10, 0xFF, 0x00, 0x0A, 0x81, 0x00, 0x00]);
 
+        let wireless = HidppTransport::build_packet(0x01, 0x05, 0x02, 0x0B, &[0x01], false)
+            .expect("wireless receiver slot packet");
+        assert_eq!(wireless, vec![0x10, 0x01, 0x05, 0x2B, 0x01, 0x00, 0x00]);
+
         let long = HidppTransport::build_packet(
             0xFF,
             0x09,
@@ -279,5 +370,59 @@ mod tests {
             &long[..10],
             &[0x11, 0xFF, 0x09, 0x6A, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00]
         );
+    }
+
+    #[test]
+    fn test_response_frame_routing_and_error_decoding() {
+        // Normal response for wired 0xFF
+        let wired_ok = [0x10, 0xFF, 0x00, 0x0A, 0x05, 0x00, 0x01];
+        assert_eq!(
+            HidppTransport::parse_response_frame(&wired_ok, 0xFF, 0x00, 0x0A).unwrap().unwrap(),
+            vec![0x05, 0x00, 0x01]
+        );
+
+        // Cross-slot filtering: packet for slot 2 must be ignored when expecting slot 1
+        let other_slot = [0x10, 0x02, 0x00, 0x0A, 0x05, 0x00, 0x01];
+        assert!(HidppTransport::parse_response_frame(&other_slot, 0x01, 0x00, 0x0A).is_none());
+
+        // Packet for slot 1 accepted when targeting slot 1
+        let slot1_ok = [0x10, 0x01, 0x03, 0x1B, 0x55, 0x01, 0x00];
+        assert_eq!(
+            HidppTransport::parse_response_frame(&slot1_ok, 0x01, 0x03, 0x1B).unwrap().unwrap(),
+            vec![0x55, 0x01, 0x00]
+        );
+
+        // HID++ 2.0 error (0xFF)
+        let v2_err = [0x10, 0xFF, 0xFF, 0x04, 0x3A, 0x02, 0x00];
+        match HidppTransport::parse_response_frame(&v2_err, 0xFF, 0x04, 0x3A)
+            .unwrap()
+            .unwrap_err()
+        {
+            MouseError::HidppDeviceError {
+                feature_idx: 0x04,
+                func_id: 0x03,
+                code: 0x02,
+                ..
+            } => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // HID++ 1.0 receiver error (0x8F) on wireless slot 1 (e.g. device asleep / resource error 0x08)
+        let v1_err = [0x10, 0x01, 0x8F, 0x00, 0x1A, 0x08, 0x00];
+        match HidppTransport::parse_response_frame(&v1_err, 0x01, 0x00, 0x1A)
+            .unwrap()
+            .unwrap_err()
+        {
+            MouseError::HidppDeviceError {
+                feature_idx: 0x00,
+                func_id: 0x01,
+                code: 0x08,
+                ..
+            } => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // 0x8F is not treated as HID++ 1.0 error when addressing wired 0xFF
+        assert!(HidppTransport::parse_response_frame(&v1_err, 0xFF, 0x00, 0x1A).is_none());
     }
 }

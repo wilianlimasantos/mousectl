@@ -92,6 +92,8 @@ pub const CAPS: DriverCaps = DriverCaps {
     native_led_modes: NATIVE_LED_MODES,
     native_speed_max: LED_SPEED_MAX,
     native_brightness_max: 7,
+    battery: false,
+    onboard_profiles: false,
 };
 
 /// Snap a DPI value to the nearest one the sensor table can express (300 DPI steps, no 3300).
@@ -764,6 +766,7 @@ impl MouseDriver for Vx6Driver {
                 color_mask: mem.led_color_mask(),
             }),
             power: None,
+            battery: None,
         })
     }
 

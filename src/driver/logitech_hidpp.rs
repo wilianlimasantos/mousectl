@@ -1,17 +1,20 @@
 use crate::driver::hidpp::features::{
-    self, OnboardMode, OnboardProfilesInfo, FEAT_ADJUSTABLE_DPI, FEAT_COLOR_LED_EFFECTS,
-    FEAT_ONBOARD_PROFILES, FEAT_REPORT_RATE, FEAT_REPORT_RATE_EXT, FEAT_RGB_EFFECTS,
-    FEAT_RGB_ZONES,
+    self, FeatureCatalog, OnboardMode, OnboardProfilesInfo, FEAT_COLOR_LED_EFFECTS,
+    FEAT_ONBOARD_PROFILES, FEAT_RGB_EFFECTS, FEAT_RGB_ZONES,
 };
 use crate::driver::hidpp::profile::{
     decode_button_record, decode_macro_sector, encode_button_record, encode_effect_11b,
-    encode_macro_sector, hz_to_report_rate_byte, parse_directory, report_rate_byte_to_hz,
+    encode_macro_sector, hz_to_onboard_rate_byte, parse_directory, report_rate_byte_to_hz,
     serialize_directory, three_zone_primary_color, DecodedButtonRecord, DirectoryEntry,
     OnboardProfileSector,
 };
-use crate::driver::hidpp::{HidppTransport, HIDPP_USAGE_PAGE, LOGITECH_VID};
+use crate::driver::hidpp::receiver;
+use crate::driver::hidpp::{
+    HidppTransport, DEVICE_INDEX_WIRED, HIDPP_USAGE_PAGE, LOGITECH_VID,
+};
+use crate::driver::oem_1d57::protocol::Battery;
 use crate::driver::{
-    default_g203_buttons, GuardAction, default_g203_g_shift_buttons, ButtonAction, DetectedMouse, DeviceInfo,
+    default_logitech_buttons, ButtonAction, DetectedMouse, DeviceInfo, DriverCaps, GuardAction,
     IdleLightingMode, LightingEffect, MouseDriver, OnboardProfileConfig, OnboardSlotInfo,
     RgbColor,
 };
@@ -20,24 +23,65 @@ use hidapi::HidApi;
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// Driver identifier preserved for Logitech G102/G203 Prodigy & LIGHTSYNC compatibility.
+pub const DRIVER_G203: &str = "logitech-g203";
+/// Driver identifier for generalized Logitech HID++ 2.0 mice & LIGHTSPEED receivers.
+pub const DRIVER_HIDPP: &str = "logitech-hidpp";
+
 /// Logitech G203 / G102 Prodigy USB PID.
 pub const PID_G203_PRODIGY: u16 = 0xC084;
 /// Logitech G203 / G102 LIGHTSYNC USB PID (confirmed on connected hardware).
 pub const PID_G203_LIGHTSYNC: u16 = 0xC092;
 
-pub const SUPPORTED_PIDS: &[(u16, &str)] = &[
+pub const SUPPORTED_WIRED_PIDS: &[(u16, &str)] = &[
     (PID_G203_PRODIGY, "Logitech G102/G203 Prodigy"),
     (PID_G203_LIGHTSYNC, "Logitech G102/G203 LIGHTSYNC"),
+    (0xC083, "Logitech G403 Prodigy"),
+    (0xC08F, "Logitech G403 HERO"),
+    (0xC08B, "Logitech G502 HERO"),
+    (0xC08D, "Logitech G502 HERO SE / LIGHTSPEED"),
+    (0xC099, "Logitech G502 X"),
+    (0xC09B, "Logitech G502 X Plus"),
+    (0xC085, "Logitech G Pro"),
+    (0xC08C, "Logitech G Pro HERO"),
+    (0xC088, "Logitech G Pro Wireless"),
+    (0xC094, "Logitech G Pro X Superlight"),
+    (0xC09D, "Logitech G Pro X Superlight 2"),
+    (0xC087, "Logitech G703 LIGHTSPEED"),
+    (0xC090, "Logitech G703 HERO"),
+    (0xC086, "Logitech G903 LIGHTSPEED"),
+    (0xC091, "Logitech G903 HERO"),
+    (0xC093, "Logitech G303 Shroud Edition"),
 ];
 
+pub fn is_logitech_driver(name: &str) -> bool {
+    matches!(name, DRIVER_G203 | DRIVER_HIDPP)
+}
+
+pub fn driver_name_for_pid(pid: u16) -> &'static str {
+    if pid == PID_G203_PRODIGY || pid == PID_G203_LIGHTSYNC {
+        DRIVER_G203
+    } else {
+        DRIVER_HIDPP
+    }
+}
+
 pub fn model_hint(pid: u16) -> Option<&'static str> {
-    SUPPORTED_PIDS
+    SUPPORTED_WIRED_PIDS
         .iter()
         .find(|(p, _)| *p == pid)
         .map(|(_, name)| *name)
+        .or_else(|| receiver::receiver_hint(pid))
 }
 
-/// Detect all connected G203 HID++ interfaces (`Usage Page 0xFF00`, fallback `interface 1`).
+fn is_hidpp_interface(dev: &hidapi::DeviceInfo, pid: u16) -> bool {
+    dev.usage_page() == HIDPP_USAGE_PAGE
+        || (dev.usage_page() == 0
+            && (dev.interface_number() == 1
+                || (receiver::is_receiver_pid(pid) && dev.interface_number() == 2)))
+}
+
+/// Detect all connected Logitech HID++ 2.0 mice and LIGHTSPEED receivers.
 pub fn detect(api: &HidApi) -> Vec<DetectedMouse> {
     let mut results = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
@@ -46,13 +90,11 @@ pub fn detect(api: &HidApi) -> Vec<DetectedMouse> {
         if dev.vendor_id() != LOGITECH_VID {
             continue;
         }
-        let Some(hint) = model_hint(dev.product_id()) else {
+        let pid = dev.product_id();
+        let Some(hint) = model_hint(pid) else {
             continue;
         };
-        // On Linux hidraw, interface 1 exposes Usage Page 0xFF00 (confirmed on hidraw3: 06 00 ff).
-        let is_hidpp_iface = dev.usage_page() == HIDPP_USAGE_PAGE
-            || (dev.usage_page() == 0 && dev.interface_number() == 1);
-        if !is_hidpp_iface {
+        if !is_hidpp_interface(dev, pid) {
             continue;
         }
         let path = dev.path().to_string_lossy().into_owned();
@@ -60,17 +102,14 @@ pub fn detect(api: &HidApi) -> Vec<DetectedMouse> {
             continue;
         }
         results.push(DetectedMouse {
-            driver_name: "logitech-g203",
+            driver_name: driver_name_for_pid(pid),
             model_hint: hint,
             vendor_id: dev.vendor_id(),
-            product_id: dev.product_id(),
+            product_id: pid,
             usage_page: dev.usage_page(),
             interface_number: dev.interface_number(),
             path,
-            product_string: dev
-                .product_string()
-                .unwrap_or(hint)
-                .to_string(),
+            product_string: dev.product_string().unwrap_or(hint).to_string(),
         });
     }
     results
@@ -81,7 +120,7 @@ pub fn try_open(
     filter_vid: Option<u16>,
     filter_pid: Option<u16>,
     hold_hw_lock: bool,
-) -> Result<Option<LogitechG203Driver>> {
+) -> Result<Option<LogitechHidppDriver>> {
     if let Some(vid) = filter_vid {
         if vid != LOGITECH_VID {
             return Ok(None);
@@ -92,17 +131,16 @@ pub fn try_open(
         if dev.vendor_id() != LOGITECH_VID {
             continue;
         }
-        if model_hint(dev.product_id()).is_none() {
+        let pid = dev.product_id();
+        let Some(hint) = model_hint(pid) else {
             continue;
-        }
-        if let Some(pid) = filter_pid {
-            if dev.product_id() != pid {
+        };
+        if let Some(want_pid) = filter_pid {
+            if pid != want_pid {
                 continue;
             }
         }
-        let is_hidpp_iface = dev.usage_page() == HIDPP_USAGE_PAGE
-            || (dev.usage_page() == 0 && dev.interface_number() == 1);
-        if !is_hidpp_iface {
+        if !is_hidpp_interface(dev, pid) {
             continue;
         }
         let path = dev.path().to_string_lossy().into_owned();
@@ -114,17 +152,17 @@ pub fn try_open(
         };
         let product_name = dev
             .product_string()
-            .or_else(|| model_hint(dev.product_id()))
-            .unwrap_or("Logitech G203")
+            .unwrap_or(hint)
             .to_string();
         let serial = dev.serial_number().map(|s| s.to_string());
-        let transport = match HidppTransport::open(
+        let mut transport = match HidppTransport::open_with_index(
             api,
             dev.vendor_id(),
-            dev.product_id(),
+            pid,
             &path,
             product_name,
             serial,
+            DEVICE_INDEX_WIRED,
         ) {
             Ok(transport) => transport,
             Err(e) => {
@@ -132,16 +170,57 @@ pub fn try_open(
                 continue;
             }
         };
-        return Ok(Some(LogitechG203Driver {
+
+        if receiver::is_receiver_pid(pid) {
+            let (probed, any_offline) = receiver::probe_first_active_slot(&mut transport);
+            match probed {
+                Some(slot) => {
+                    transport.set_dev_index(slot.dev_index);
+                    if let Some(name) = slot.name.filter(|n| !n.trim().is_empty()) {
+                        transport.product_name = name;
+                    }
+                }
+                None => {
+                    if any_offline {
+                        crate::driver::keep_failure(
+                            &mut failure,
+                            MouseError::Protocol(
+                                "Mouse Logitech LIGHTSPEED em sleep ou fora do alcance do receptor (mova o mouse e tente novamente)"
+                                    .into(),
+                            ),
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let mut driver = LogitechHidppDriver {
             transport,
+            driver_name: driver_name_for_pid(pid),
+            catalog: FeatureCatalog::default(),
+            dpi_range: (200, 8000),
+            dpi_step: 50,
+            supported_polling_rates: vec![125, 250, 500, 1000],
+            caps: DriverCaps::logitech_g203(),
             _hw_lock: hw_lock,
-        }));
+        };
+        // Tolerate transient boot errors during `--restore-last` on initial open; `info()` retries
+        // discovery with the caller's configured timeout.
+        let _ = driver.discover_capabilities();
+        return Ok(Some(driver));
     }
     failure.map_or(Ok(None), Err)
 }
 
-pub struct LogitechG203Driver {
+pub struct LogitechHidppDriver {
     transport: HidppTransport,
+    driver_name: &'static str,
+    catalog: FeatureCatalog,
+    dpi_range: (u16, u16),
+    dpi_step: u16,
+    supported_polling_rates: Vec<u16>,
+    caps: DriverCaps,
     _hw_lock: Option<crate::hwlock::HwLock>,
 }
 
@@ -153,11 +232,70 @@ fn format_hex_bytes(bytes: &[u8]) -> String {
         .join(" ")
 }
 
-impl LogitechG203Driver {
-    fn validate_dpi(dpi: u16) -> Result<()> {
-        if !(200..=8000).contains(&dpi) {
+impl LogitechHidppDriver {
+    /// Discover supported HID++ 2.0 features, DPI range/step, polling rates, and onboard capabilities.
+    fn discover_capabilities(&mut self) -> Result<()> {
+        let catalog = FeatureCatalog::discover(&mut self.transport)?;
+
+        let dpi_caps = if catalog.extended_dpi.is_some() {
+            match features::f2202_get_sensor_dpi_range(&mut self.transport, 0).ok().flatten() {
+                Some(c) => Some(c),
+                None if catalog.adjustable_dpi.is_some() => {
+                    features::f2201_get_sensor_dpi_list(&mut self.transport, 0).ok().flatten()
+                }
+                None => None,
+            }
+        } else if catalog.adjustable_dpi.is_some() {
+            features::f2201_get_sensor_dpi_list(&mut self.transport, 0).ok().flatten()
+        } else {
+            None
+        };
+        if let Some(c) = dpi_caps {
+            self.dpi_range = (c.min, c.max);
+            self.dpi_step = c.step.max(1);
+        } else {
+            self.dpi_range = (200, 8000);
+            self.dpi_step = 50;
+        }
+
+        let mut rates = if catalog.report_rate_ext.is_some() {
+            features::f8061_get_report_rate_list(&mut self.transport).unwrap_or_default()
+        } else if catalog.report_rate.is_some() {
+            features::f8060_get_report_rate_list(&mut self.transport).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if rates.is_empty() {
+            rates = vec![125, 250, 500, 1000];
+        }
+        self.supported_polling_rates = rates;
+
+        let ob_info = if catalog.has_onboard_profiles() {
+            features::f8100_get_info(&mut self.transport).ok()
+        } else {
+            None
+        };
+
+        self.caps = catalog.to_driver_caps(ob_info.as_ref(), self.dpi_step);
+        self.catalog = catalog;
+        Ok(())
+    }
+
+    fn validate_dpi(&self, dpi: u16) -> Result<()> {
+        let (min, max) = self.dpi_range;
+        if !(min..=max).contains(&dpi) {
             return Err(MouseError::InvalidArgument(format!(
-                "G203 DPI must be between 200 and 8000 (got {dpi})"
+                "DPI must be between {min} and {max} for this device (got {dpi})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_polling_rate(&self, hz: u16) -> Result<()> {
+        if !self.supported_polling_rates.is_empty() && !self.supported_polling_rates.contains(&hz) {
+            return Err(MouseError::InvalidArgument(format!(
+                "Unsupported polling rate {hz} Hz (supported: {:?})",
+                self.supported_polling_rates
             )));
         }
         Ok(())
@@ -321,22 +459,15 @@ impl LogitechG203Driver {
     }
 
     /// Canonical hardware RGB runtime & NV EEPROM pipeline shared by GUI (`apply_onboard_profile`),
-    /// CLI (`mousectl rgb ...`), slot switching (`select_profile_slot`), and `--restore-last`:
-    ///
-    /// 1. Releases `0x8071` SW control (`0x00`) and persists active (`pm=0, flags=0x03`) +
-    ///    passive/idle (`pm=1, flags=0x07`) 11-byte effects into `0x8071` NV EEPROM
-    ///    (`VOLATILE_AND_NON_VOLATILE`), or `0x8070` NV on G203 Prodigy (`0xc084`).
-    /// 2. If `effect` is `ThreeZone { left, center, right }`, locks `0x8071` SW control with
-    ///    `SW_CTRL_ALL (0x03 = clusters | power_modes)` so the firmware never overrides the 3 LEDs
-    ///    during idle/power-save, then latches the 3 zones via `0x8081` while keeping `0x8100` in
-    ///    `Onboard` mode (preserving onboard DPI, buttons, G-Shift, and macros).
-    /// 3. For native onboard effects (`Off`, `Fixed`, `Breathing`, `Cycle`, `ColorWave`), leaves
-    ///    `0x8071` in FW control (`0x00`) so the hardware LED engine runs directly from EEPROM/Flash.
+    /// CLI (`mousectl rgb ...`), slot switching (`select_profile_slot`), and `--restore-last`.
     fn apply_rgb_canonical(
         &mut self,
         effect: LightingEffect,
         idle: IdleLightingMode,
     ) -> Result<()> {
+        if !self.catalog.has_rgb() {
+            return Ok(());
+        }
         let (active_11b, passive_11b) = Self::compute_nv_effect_pair(effect, idle);
 
         if self.transport.find_feature(FEAT_RGB_EFFECTS)?.is_some() {
@@ -404,13 +535,15 @@ impl LogitechG203Driver {
             right,
         } = effect
         {
-            let fallback = three_zone_primary_color(left, center, right);
-            std::thread::sleep(Duration::from_millis(30));
-            self.apply_three_zone_overlay([left, center, right])?;
-            let sw_state = features::f8071_get_sw_control(&mut self.transport).ok();
-            eprintln!(
-                "[mousectl][flash] ThreeZone ativo via 0x8081 ({left} | {center} | {right}), sw_ctrl={sw_state:?}, fallback Flash/EEPROM={fallback}"
-            );
+            if self.catalog.has_three_zone() {
+                let fallback = three_zone_primary_color(left, center, right);
+                std::thread::sleep(Duration::from_millis(30));
+                self.apply_three_zone_overlay([left, center, right])?;
+                let sw_state = features::f8071_get_sw_control(&mut self.transport).ok();
+                eprintln!(
+                    "[mousectl][flash] ThreeZone ativo via 0x8081 ({left} | {center} | {right}), sw_ctrl={sw_state:?}, fallback Flash/EEPROM={fallback}"
+                );
+            }
         } else if self.transport.find_feature(FEAT_RGB_EFFECTS)?.is_some() {
             let _ = features::f8071_set_sw_control(&mut self.transport, false);
         }
@@ -437,21 +570,28 @@ impl LogitechG203Driver {
             )));
         }
 
-        let (effective_lighting, effective_idle) = if let Some((eff, idle)) = lighting_override {
-            let effect_11b = encode_effect_11b(eff, false);
-            let is_multi = if self.transport.find_feature(FEAT_RGB_EFFECTS)?.is_some() {
-                features::f8071_is_multi_cluster_effect(&mut self.transport, effect_11b[0])
-                    .unwrap_or(matches!(eff, LightingEffect::ColorWave { .. }))
+        let has_rgb = self.catalog.has_rgb();
+        let has_8071 = self.catalog.rgb_effects.is_some();
+
+        let (effective_lighting, effective_idle) = if has_rgb {
+            if let Some((eff, idle)) = lighting_override {
+                let effect_11b = encode_effect_11b(eff, false);
+                let is_multi = if has_8071 {
+                    features::f8071_is_multi_cluster_effect(&mut self.transport, effect_11b[0])
+                        .unwrap_or(matches!(eff, LightingEffect::ColorWave { .. }))
+                } else {
+                    false
+                };
+                profile.set_lighting_with_idle(eff, idle, is_multi);
+                (eff, idle)
             } else {
-                false
-            };
-            profile.set_lighting_with_idle(eff, idle, is_multi);
-            (eff, idle)
+                (
+                    profile.get_lighting_effect().unwrap_or(LightingEffect::Off),
+                    profile.get_idle_lighting_mode(),
+                )
+            }
         } else {
-            (
-                profile.get_lighting_effect().unwrap_or(LightingEffect::Off),
-                profile.get_idle_lighting_mode(),
-            )
+            (LightingEffect::Off, IdleLightingMode::DimHalf)
         };
 
         profile.bump_write_counter();
@@ -462,7 +602,7 @@ impl LogitechG203Driver {
 
         // 0. Ensure Onboard Mode before flashing (matching Logitech OMM, which writes 0x8100
         //    in Onboard Mode rather than while a Host Mode RGB preview session is active).
-        if self.transport.find_feature(FEAT_RGB_EFFECTS)?.is_some() {
+        if has_8071 {
             let _ = features::f8071_set_sw_control(&mut self.transport, false);
         }
         if matches!(
@@ -487,22 +627,29 @@ impl LogitechG203Driver {
         let readback_crc = u16::from_be_bytes([readback[len - 2], readback[len - 1]]);
         let exact_match = readback == profile.bytes;
 
-        let write_counter = u16::from_le_bytes([readback[0x12], readback[0x13]]);
+        let wc_off = if profile.format >= 6 { 0x23 } else { 0x12 };
+        let write_counter = if readback.len() >= wc_off + 2 {
+            u16::from_le_bytes([readback[wc_off], readback[wc_off + 1]])
+        } else {
+            0
+        };
         eprintln!(
             "[mousectl][flash] sector={target_sector:#06x} len={len} wc={write_counter} crc_written=0x{expected_crc:04X} crc_readback=0x{readback_crc:04X} match={exact_match}"
         );
-        eprintln!(
-            "[mousectl][flash]   legacy_rgb(0x0D..0x0F)=[{}] logo_active(0xD0..0xDA)=[{}] side_active(0xDB..0xE5)=[{}]",
-            format_hex_bytes(&readback[0x0D..0x10]),
-            format_hex_bytes(&readback[0xD0..0xDB]),
-            format_hex_bytes(&readback[0xDB..0xE6]),
-        );
-        if len >= 0xFC + 2 {
+        if has_rgb && len >= 0xE6 {
             eprintln!(
-                "[mousectl][flash]   logo_idle(0xE6..0xF0)=[{}] side_idle(0xF1..0xFB)=[{}]",
-                format_hex_bytes(&readback[0xE6..0xF1]),
-                format_hex_bytes(&readback[0xF1..0xFC]),
+                "[mousectl][flash]   legacy_rgb(0x0D..0x0F)=[{}] logo_active(0xD0..0xDA)=[{}] side_active(0xDB..0xE5)=[{}]",
+                format_hex_bytes(&readback[0x0D..0x10]),
+                format_hex_bytes(&readback[0xD0..0xDB]),
+                format_hex_bytes(&readback[0xDB..0xE6]),
             );
+            if len >= 0xFC + 2 {
+                eprintln!(
+                    "[mousectl][flash]   logo_idle(0xE6..0xF0)=[{}] side_idle(0xF1..0xFB)=[{}]",
+                    format_hex_bytes(&readback[0xE6..0xF1]),
+                    format_hex_bytes(&readback[0xF1..0xFC]),
+                );
+            }
         }
         if !exact_match {
             let first_diff = readback
@@ -521,7 +668,7 @@ impl LogitechG203Driver {
 
         // 4. Exact finalization sequence:
         //    f8071_set_sw_control(false) -> f8100_set_onboard_mode(Onboard) -> f8100_set_active_profile(target_sector)
-        if self.transport.find_feature(FEAT_RGB_EFFECTS)?.is_some() {
+        if has_8071 {
             if let Err(e) = features::f8071_set_sw_control(&mut self.transport, false) {
                 eprintln!("[mousectl][flash] aviso: f8071_set_sw_control(false) falhou: {e}");
             }
@@ -532,13 +679,19 @@ impl LogitechG203Driver {
         std::thread::sleep(Duration::from_millis(15));
 
         // 5. Canonical RGB runtime & `0x8071` NV EEPROM persistence (and `0x8081` overlay for ThreeZone).
-        if let Err(e) = self.apply_rgb_canonical(effective_lighting, effective_idle) {
-            eprintln!("[mousectl][flash] aviso: falha no pipeline RGB canônico: {e}");
+        if has_rgb {
+            if let Err(e) = self.apply_rgb_canonical(effective_lighting, effective_idle) {
+                eprintln!("[mousectl][flash] aviso: falha no pipeline RGB canônico: {e}");
+            }
         }
 
         let final_mode = features::f8100_get_onboard_mode(&mut self.transport).ok();
         let final_sec = features::f8100_get_active_profile(&mut self.transport).ok();
-        let final_sw = features::f8071_get_sw_control(&mut self.transport).ok();
+        let final_sw = if has_8071 {
+            features::f8071_get_sw_control(&mut self.transport).ok()
+        } else {
+            None
+        };
         eprintln!(
             "[mousectl][flash] commit concluído: mode={final_mode:?} active_sector={} sw_ctrl={final_sw:?}",
             final_sec
@@ -548,11 +701,14 @@ impl LogitechG203Driver {
         Ok(())
     }
 
-    /// Prepare the G203 LIGHTSYNC for direct `0x8081` live RGB streaming:
+    /// Prepare the mouse for direct `0x8081` live RGB streaming:
     /// 1. Switch `0x8100` to Host Mode (`2`).
     /// 2. Wait 45 ms for the MCU to finish switching away from the Onboard LED engine.
     /// 3. Enable `0x8071` SW control (`[0x01, 0x01, 0x00]`) with automatic retry.
     fn enter_host_rgb_session(&mut self) -> Result<()> {
+        if !self.catalog.has_rgb() {
+            return Ok(());
+        }
         if self.transport.find_feature(FEAT_ONBOARD_PROFILES)?.is_some() {
             features::f8100_set_onboard_mode(&mut self.transport, OnboardMode::Host)?;
             std::thread::sleep(Duration::from_millis(45));
@@ -654,8 +810,12 @@ impl LogitechG203Driver {
     }
 
     /// Apply lighting live without flashing onboard profile (for CLI `--no-persist` or one-shot preview).
-    /// Waits 45 ms after switching to Host Mode so the G203 MCU reliably latches the first frame.
+    /// Waits 45 ms after switching to Host Mode so the MCU reliably latches the first frame.
     fn apply_live_lighting(&mut self, effect: LightingEffect) -> Result<()> {
+        if !self.catalog.has_rgb() {
+            return Err(MouseError::UnsupportedFeature(FEAT_RGB_EFFECTS));
+        }
+
         if self.transport.find_feature(FEAT_ONBOARD_PROFILES)?.is_some() {
             features::f8100_set_onboard_mode(&mut self.transport, OnboardMode::Host)?;
             std::thread::sleep(Duration::from_millis(45));
@@ -763,7 +923,12 @@ impl LogitechG203Driver {
         is_g_shift: bool,
         next_macro_sector: &mut u16,
     ) -> Result<()> {
-        for (btn_idx, action) in buttons.iter().enumerate() {
+        let (_, max_slots) = if is_g_shift {
+            profile.g_shift_button_table_layout()
+        } else {
+            profile.button_table_layout()
+        };
+        for (btn_idx, action) in buttons.iter().take(max_slots).enumerate() {
             let rec = match action {
                 ButtonAction::Macro(steps) if !steps.is_empty() => {
                     while *next_macro_sector == target_sector {
@@ -796,39 +961,93 @@ impl LogitechG203Driver {
         }
         Ok(())
     }
+
+    fn apply_live_polling_rate(&mut self, hz: u16) -> Result<()> {
+        if self.catalog.report_rate_ext.is_some() {
+            let _ = features::f8061_set_report_rate_hz(&mut self.transport, hz);
+        } else if self.catalog.report_rate.is_some() && hz <= 1000 {
+            let rate_ms = hz_to_onboard_rate_byte(hz)?;
+            let _ = features::f8060_set_report_rate_ms(&mut self.transport, rate_ms);
+        }
+        Ok(())
+    }
 }
 
-impl MouseDriver for LogitechG203Driver {
+impl MouseDriver for LogitechHidppDriver {
     fn driver_name(&self) -> &'static str {
-        "logitech-g203"
+        self.driver_name
+    }
+
+    fn capabilities(&self) -> DriverCaps {
+        self.caps
     }
 
     fn info(&mut self) -> Result<DeviceInfo> {
+        self.discover_capabilities()?;
+
+        let fw_info = if self.catalog.device_info.is_some() {
+            features::f0003_get_device_info(&mut self.transport).ok().flatten()
+        } else {
+            None
+        };
         let name = features::get_device_name(&mut self.transport)?
             .unwrap_or_else(|| self.transport.product_name.clone());
 
         let mut extra = Vec::new();
-        for (fid, label) in [
-            (FEAT_ADJUSTABLE_DPI, "0x2201 AdjustableDPI"),
-            (FEAT_REPORT_RATE, "0x8060 ReportRate"),
-            (FEAT_REPORT_RATE_EXT, "0x8061 ReportRateExtended"),
-            (FEAT_COLOR_LED_EFFECTS, "0x8070 ColorLEDEffects"),
-            (FEAT_RGB_EFFECTS, "0x8071 RGBEffects"),
-            (FEAT_RGB_ZONES, "0x8081 RGBZones"),
-            (FEAT_ONBOARD_PROFILES, "0x8100 OnboardProfiles"),
-        ] {
-            if let Some(d) = self.transport.find_feature(fid)? {
-                extra.push((
-                    label.to_string(),
-                    format!("idx={:#04x} ver={}", d.index, d.version),
-                ));
+        let connection_desc = if self.transport.is_wireless_slot() {
+            format!("LIGHTSPEED Receptor (slot {})", self.transport.dev_index())
+        } else {
+            "Cabo USB (0xFF)".to_string()
+        };
+        extra.push(("Connection".into(), connection_desc));
+
+        if let Some(ref fw) = fw_info {
+            if let Some(ref ver) = fw.firmware_version {
+                extra.push(("Firmware".into(), ver.clone()));
             }
         }
 
-        let current_dpi = if self.transport.find_feature(FEAT_ADJUSTABLE_DPI)?.is_some() {
+        for (label, d) in self.catalog.summary_entries() {
+            extra.push((
+                label.to_string(),
+                format!("idx={:#04x} ver={}", d.index, d.version),
+            ));
+        }
+
+        let current_dpi = if self.catalog.extended_dpi.is_some() {
+            features::f2202_get_sensor_dpi(&mut self.transport, 0)
+                .ok()
+                .or_else(|| {
+                    if self.catalog.adjustable_dpi.is_some() {
+                        features::f2201_get_sensor_dpi(&mut self.transport, 0)
+                            .ok()
+                            .map(|(cur, _)| cur)
+                    } else {
+                        None
+                    }
+                })
+        } else if self.catalog.adjustable_dpi.is_some() {
             features::f2201_get_sensor_dpi(&mut self.transport, 0)
                 .ok()
                 .map(|(cur, _)| cur)
+        } else {
+            None
+        };
+
+        let battery = if self.catalog.has_battery() {
+            match features::read_hidpp_battery(&mut self.transport).ok().flatten() {
+                Some(b) => {
+                    extra.push((
+                        "Bateria".into(),
+                        format!("{}% ({})", b.percent, b.status_label),
+                    ));
+                    Some(Battery {
+                        percent: b.percent,
+                        charging: b.charging,
+                    })
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -842,13 +1061,18 @@ impl MouseDriver for LogitechG203Driver {
         let mut default_dpi_index = None;
         let mut dpi_shift_index = None;
         let mut active_dpi_index = None;
-        let mut buttons = default_g203_buttons();
-        let mut g_shift_buttons = default_g203_g_shift_buttons();
+        let btn_count = self.caps.button_count;
+        let mut buttons = default_logitech_buttons(btn_count);
+        let mut g_shift_buttons = if self.caps.supports_g_shift() {
+            vec![ButtonAction::Disabled; btn_count]
+        } else {
+            Vec::new()
+        };
         let mut lighting_effect = None;
         let mut idle_lighting = IdleLightingMode::DimHalf;
         let mut lighting_summary = None;
 
-        if self.transport.find_feature(FEAT_ONBOARD_PROFILES)?.is_some() {
+        if self.catalog.has_onboard_profiles() {
             let ob_info = features::f8100_get_info(&mut self.transport)?;
             let mode = features::f8100_get_onboard_mode(&mut self.transport)?;
             let active_sec = features::f8100_get_active_profile(&mut self.transport)?;
@@ -922,26 +1146,28 @@ impl MouseDriver for LogitechG203Driver {
                     dpi_stages = prof.get_dpi_table();
                     default_dpi_index = Some(prof.get_default_dpi_index());
                     dpi_shift_index = Some(prof.get_dpi_shift_index());
-                    lighting_effect = prof.get_lighting_effect();
-                    idle_lighting = prof.get_idle_lighting_mode();
-                    lighting_summary = Some(prof.describe_lighting());
+                    if self.catalog.has_rgb() {
+                        lighting_effect = prof.get_lighting_effect();
+                        idle_lighting = prof.get_idle_lighting_mode();
+                        lighting_summary = Some(prof.describe_lighting());
+                    }
 
                     let mut macro_sector_cache: HashMap<u16, Vec<u8>> = HashMap::new();
-                    let raw_primary: Vec<[u8; 4]> = (0..6)
+                    let raw_primary: Vec<[u8; 4]> = (0..btn_count)
                         .filter_map(|i| prof.get_button_raw(i).ok())
                         .collect();
-                    let raw_gshift: Vec<[u8; 4]> = (0..6)
+                    let raw_gshift: Vec<[u8; 4]> = (0..btn_count)
                         .filter_map(|i| prof.get_g_shift_button_raw(i).ok())
                         .collect();
 
                     let parsed_primary =
                         self.decode_button_slice(&ob_info, &raw_primary, &mut macro_sector_cache);
-                    if parsed_primary.len() == 6 {
+                    if parsed_primary.len() == btn_count {
                         buttons = parsed_primary;
                     }
                     let parsed_gshift =
                         self.decode_button_slice(&ob_info, &raw_gshift, &mut macro_sector_cache);
-                    if parsed_gshift.len() == 6 {
+                    if parsed_gshift.len() == btn_count {
                         g_shift_buttons = parsed_gshift;
                     }
                 }
@@ -960,30 +1186,35 @@ impl MouseDriver for LogitechG203Driver {
             onboard_slots,
             profile_format,
             polling_rate_hz,
-            supported_polling_rates: vec![125, 250, 500, 1000],
+            supported_polling_rates: self.supported_polling_rates.clone(),
             current_dpi,
-            dpi_range: (200, 8000),
+            dpi_range: self.dpi_range,
             dpi_stages,
             default_dpi_index,
             dpi_shift_index,
             active_dpi_index,
-            button_count: 6,
+            button_count: btn_count,
             buttons,
             g_shift_buttons,
             lighting_effect,
             idle_lighting,
             lighting_summary,
             extra_details: extra,
-            caps: crate::driver::DriverCaps::logitech_g203(),
+            caps: self.caps,
             native_led: None,
             power: None,
+            battery,
         })
     }
 
     fn set_dpi(&mut self, dpi: u16, slot: Option<u8>, persist: bool) -> Result<()> {
-        Self::validate_dpi(dpi)?;
+        let _ = self.discover_capabilities();
+        self.validate_dpi(dpi)?;
 
         if !persist {
+            if self.catalog.extended_dpi.is_some() {
+                return features::f2202_set_sensor_dpi(&mut self.transport, 0, dpi);
+            }
             return features::f2201_set_sensor_dpi(&mut self.transport, 0, dpi, 0);
         }
 
@@ -1002,13 +1233,14 @@ impl MouseDriver for LogitechG203Driver {
     }
 
     fn set_dpi_stages(&mut self, stages: &[u16], default_index: u8) -> Result<()> {
+        let _ = self.discover_capabilities();
         if stages.is_empty() || stages.len() > 5 {
             return Err(MouseError::InvalidArgument(
-                "G203 supports 1 to 5 onboard DPI stages".into(),
+                "Logitech onboard profiles support 1 to 5 DPI stages".into(),
             ));
         }
         for &d in stages {
-            Self::validate_dpi(d)?;
+            self.validate_dpi(d)?;
         }
         if default_index as usize >= stages.len() {
             return Err(MouseError::InvalidArgument(format!(
@@ -1025,16 +1257,26 @@ impl MouseDriver for LogitechG203Driver {
     }
 
     fn set_polling_rate(&mut self, hz: u16) -> Result<()> {
-        let rate_ms = hz_to_report_rate_byte(hz)?;
-        let (info, target_sector, mut profile, migrated) = self.load_writable_profile()?;
-        profile.set_report_rate_hz(hz)?;
-        self.commit_profile(&info, target_sector, &mut profile, migrated, None)?;
-        // Also apply live if the device additionally exposes legacy 0x8060.
-        let _ = features::f8060_set_report_rate_ms(&mut self.transport, rate_ms);
-        Ok(())
+        let _ = self.discover_capabilities();
+        self.validate_polling_rate(hz)?;
+        let _ = hz_to_onboard_rate_byte(hz)?;
+
+        if self.catalog.has_onboard_profiles() {
+            let (info, target_sector, mut profile, migrated) = self.load_writable_profile()?;
+            profile.set_report_rate_hz(hz)?;
+            self.commit_profile(&info, target_sector, &mut profile, migrated, None)?;
+            self.apply_live_polling_rate(hz)?;
+            Ok(())
+        } else {
+            self.apply_live_polling_rate(hz)
+        }
     }
 
     fn set_lighting(&mut self, effect: LightingEffect, persist: bool) -> Result<()> {
+        let _ = self.discover_capabilities();
+        if !self.catalog.has_rgb() {
+            return Err(MouseError::UnsupportedFeature(FEAT_RGB_EFFECTS));
+        }
         if !persist {
             return self.apply_live_lighting(effect);
         }
@@ -1059,6 +1301,9 @@ impl MouseDriver for LogitechG203Driver {
     }
 
     fn send_rgb_zones_frame(&mut self, zones: [RgbColor; 3]) -> Result<()> {
+        if !self.catalog.has_rgb() {
+            return Ok(());
+        }
         if self.transport.find_feature(FEAT_RGB_ZONES)?.is_some() {
             self.send_8081_zones_with_retry(zones)
         } else {
@@ -1067,6 +1312,9 @@ impl MouseDriver for LogitechG203Driver {
     }
 
     fn apply_three_zone_overlay(&mut self, zones: [RgbColor; 3]) -> Result<()> {
+        if !self.catalog.has_three_zone() {
+            return Ok(());
+        }
         self.apply_three_zone_live(zones, false)?;
         std::thread::sleep(Duration::from_millis(35));
         let _ = self.send_rgb_zones_frame(zones);
@@ -1078,6 +1326,9 @@ impl MouseDriver for LogitechG203Driver {
         effect: LightingEffect,
         idle: IdleLightingMode,
     ) -> Result<()> {
+        if !self.catalog.has_rgb() {
+            return Ok(());
+        }
         self.restore_onboard_mode()?;
         std::thread::sleep(Duration::from_millis(20));
         self.apply_rgb_canonical(effect, idle)
@@ -1093,16 +1344,21 @@ impl MouseDriver for LogitechG203Driver {
         idle: IdleLightingMode,
         resync_nv: bool,
     ) -> Result<()> {
+        let _ = self.discover_capabilities();
+        if !self.catalog.has_rgb() {
+            return Ok(());
+        }
         if resync_nv {
             return self.sync_lighting_runtime(effect, idle);
         }
         // Boot-time fast path: the mouse already booted from its NV EEPROM / Flash profile, so only
-        // the RAM-only state must be fixed up. No EEPROM write, no active-profile reload (both
-        // cause visible LED flicker and, for the EEPROM, wear on every plug-in).
-        if matches!(
-            features::f8100_get_onboard_mode(&mut self.transport),
-            Ok(OnboardMode::Host)
-        ) {
+        // the RAM-only state must be fixed up.
+        if self.catalog.has_onboard_profiles()
+            && matches!(
+                features::f8100_get_onboard_mode(&mut self.transport),
+                Ok(OnboardMode::Host)
+            )
+        {
             features::f8100_set_onboard_mode(&mut self.transport, OnboardMode::Onboard)?;
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1111,7 +1367,7 @@ impl MouseDriver for LogitechG203Driver {
                 left,
                 center,
                 right,
-            } => {
+            } if self.catalog.has_three_zone() => {
                 let zones = [left, center, right];
                 self.apply_three_zone_live(zones, false)?;
                 std::thread::sleep(Duration::from_millis(35));
@@ -1134,6 +1390,9 @@ impl MouseDriver for LogitechG203Driver {
     }
 
     fn guard_tick(&mut self, zones: [RgbColor; 3], force_resend: bool) -> Result<GuardAction> {
+        if !self.catalog.has_three_zone() {
+            return Ok(GuardAction::Idle);
+        }
         if matches!(
             features::f8100_get_onboard_mode(&mut self.transport),
             Ok(OnboardMode::Host)
@@ -1162,10 +1421,10 @@ impl MouseDriver for LogitechG203Driver {
             right,
         }) = committed
         {
-            // restore_onboard_mode() hands the LEDs back to the firmware, which shows the NV
-            // fallback colour; the saved 3-Zone palette is RAM-only, so put it back.
-            std::thread::sleep(Duration::from_millis(30));
-            self.apply_three_zone_overlay([left, center, right])?;
+            if self.catalog.has_three_zone() {
+                std::thread::sleep(Duration::from_millis(30));
+                self.apply_three_zone_overlay([left, center, right])?;
+            }
         }
         Ok(())
     }
@@ -1174,9 +1433,11 @@ impl MouseDriver for LogitechG203Driver {
         if self.transport.find_feature(FEAT_RGB_EFFECTS)?.is_some() {
             let _ = features::f8071_set_sw_control(&mut self.transport, false);
         }
-        features::f8100_set_onboard_mode(&mut self.transport, OnboardMode::Onboard)?;
-        if let Ok(active_sec) = features::f8100_get_active_profile(&mut self.transport) {
-            let _ = features::f8100_set_active_profile(&mut self.transport, active_sec);
+        if self.catalog.has_onboard_profiles() {
+            features::f8100_set_onboard_mode(&mut self.transport, OnboardMode::Onboard)?;
+            if let Ok(active_sec) = features::f8100_get_active_profile(&mut self.transport) {
+                let _ = features::f8100_set_active_profile(&mut self.transport, active_sec);
+            }
         }
         Ok(())
     }
@@ -1222,12 +1483,14 @@ impl MouseDriver for LogitechG203Driver {
         std::thread::sleep(Duration::from_millis(20));
         features::f8100_set_active_profile(&mut self.transport, sector)?;
         std::thread::sleep(Duration::from_millis(15));
-        if let Ok(raw) =
-            features::f8100_read_sector(&mut self.transport, sector, info.sector_size, true)
-        {
-            if let Ok(prof) = OnboardProfileSector::new(info.profile_format, raw) {
-                if let Some(eff) = prof.get_lighting_effect() {
-                    let _ = self.apply_rgb_canonical(eff, prof.get_idle_lighting_mode());
+        if self.catalog.has_rgb() {
+            if let Ok(raw) =
+                features::f8100_read_sector(&mut self.transport, sector, info.sector_size, true)
+            {
+                if let Ok(prof) = OnboardProfileSector::new(info.profile_format, raw) {
+                    if let Some(eff) = prof.get_lighting_effect() {
+                        let _ = self.apply_rgb_canonical(eff, prof.get_idle_lighting_mode());
+                    }
                 }
             }
         }
@@ -1235,13 +1498,14 @@ impl MouseDriver for LogitechG203Driver {
     }
 
     fn apply_onboard_profile(&mut self, config: &OnboardProfileConfig) -> Result<()> {
+        let _ = self.discover_capabilities();
         if config.dpi_stages.is_empty() || config.dpi_stages.len() > 5 {
             return Err(MouseError::InvalidArgument(
-                "G203 supports 1 to 5 onboard DPI stages".into(),
+                "Logitech onboard profiles support 1 to 5 DPI stages".into(),
             ));
         }
         for &d in &config.dpi_stages {
-            Self::validate_dpi(d)?;
+            self.validate_dpi(d)?;
         }
         if config.default_dpi_index as usize >= config.dpi_stages.len() {
             return Err(MouseError::InvalidArgument(format!(
@@ -1255,7 +1519,8 @@ impl MouseDriver for LogitechG203Driver {
         } else {
             0
         };
-        let rate_ms = hz_to_report_rate_byte(config.polling_rate_hz)?;
+        self.validate_polling_rate(config.polling_rate_hz)?;
+        let _ = hz_to_onboard_rate_byte(config.polling_rate_hz)?;
 
         let (info, target_sector, mut profile, update_dir) =
             self.load_writable_profile_for_sector(config.target_sector)?;
@@ -1287,15 +1552,19 @@ impl MouseDriver for LogitechG203Driver {
             )?;
         }
 
+        let lighting_override = self
+            .catalog
+            .has_rgb()
+            .then_some((config.lighting, config.idle_lighting));
         self.commit_profile(
             &info,
             target_sector,
             &mut profile,
             update_dir,
-            Some((config.lighting, config.idle_lighting)),
+            lighting_override,
         )?;
         let _ = features::f8100_set_active_dpi_index(&mut self.transport, config.default_dpi_index);
-        let _ = features::f8060_set_report_rate_ms(&mut self.transport, rate_ms);
+        self.apply_live_polling_rate(config.polling_rate_hz)?;
 
         Ok(())
     }

@@ -3,6 +3,7 @@
 //! Transport: HID Feature reports on the collection with Usage Page `0x000B`, Usage `0`, and
 //! asynchronous `0x03` notifications read from the same HID handle.
 
+pub mod ble;
 pub mod models;
 pub mod protocol;
 
@@ -25,7 +26,7 @@ use crate::error::{MouseError, Result};
 use crate::hwlock::{self, HwLock};
 use hidapi::{HidApi, HidDevice};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 const USAGE_PAGE_CONFIG: u16 = 0x000B;
@@ -34,6 +35,11 @@ const REPORT_CACHE_LEN: usize = DPI_LEN + LIGHT_LEN + POLLING_LEN;
 
 /// Explicit model hint set by CLI `--device x11|x6|v6` to disambiguate the shared `1D57:FA60` dongle.
 static PREFERRED_MODEL: AtomicU8 = AtomicU8::new(0);
+static DONGLE_HW_CONFIRMED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_dongle_hw_confirmed() -> bool {
+    DONGLE_HW_CONFIRMED.load(Ordering::Relaxed)
+}
 
 pub fn set_preferred_model(model: Option<OemModel>) {
     let v = match model {
@@ -76,42 +82,133 @@ fn is_config_interface(dev: &hidapi::DeviceInfo) -> bool {
         && dev.usage() == 0
 }
 
+fn spec_from_dpi_report_tail(tail: u8) -> Option<&'static ModelSpec> {
+    match tail {
+        0x01 => Some(&models::SPEC_X6),
+        0x03 => Some(&models::SPEC_M800_MINI),
+        _ => None,
+    }
+}
+
+fn resolve_dongle_fallback(
+    dir: &Path,
+    preferred: Option<OemModel>,
+    product_string: Option<&str>,
+) -> (&'static ModelSpec, bool) {
+    if let Some(model) = preferred {
+        return (ModelSpec::for_model(model), false);
+    }
+    if let Some(spec) = product_string.and_then(ModelSpec::from_product_string) {
+        return (spec, true);
+    }
+    if let Some(model) = crate::cache::load_dongle_model(dir, VID, PID_DONGLE) {
+        return (ModelSpec::for_model(model), false);
+    }
+    (&SPEC_X11, false)
+}
+
 fn resolve_spec_static(pid: u16, product_string: Option<&str>) -> &'static ModelSpec {
     if let Some(spec) = ModelSpec::from_wired_pid(pid) {
         return spec;
     }
-    if let Some(model) = preferred_model() {
-        return ModelSpec::for_model(model);
-    }
-    if let Some(spec) = product_string.and_then(ModelSpec::from_product_string) {
-        return spec;
-    }
-    &SPEC_X11
+    resolve_dongle_fallback(
+        &crate::profiles::default_config_dir(),
+        preferred_model(),
+        product_string,
+    )
+    .0
 }
 
-/// Probe briefly on the shared `1D57:FA60` dongle for a `0x03 <model_byte>` notification.
-fn probe_dongle_spec(device: &HidDevice, product_string: Option<&str>) -> &'static ModelSpec {
-    if let Some(model) = preferred_model() {
-        return ModelSpec::for_model(model);
-    }
-    if let Some(spec) = product_string.and_then(ModelSpec::from_product_string) {
-        return spec;
-    }
-    let deadline = Instant::now() + Duration::from_millis(DONGLE_PROBE_MS);
+fn poll_model_byte(device: &HidDevice, duration: Duration) -> Option<&'static ModelSpec> {
+    let deadline = Instant::now() + duration;
     let mut buf = [0u8; 16];
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match device.read_timeout(&mut buf, left.as_millis().max(1) as i32) {
             Ok(n) if n >= 3 => {
                 if let Some(spec) = extract_model_byte(&buf[..n]).and_then(ModelSpec::from_model_byte)
                 {
-                    return spec;
+                    return Some(spec);
                 }
             }
             Ok(_) => {}
             Err(_) => break,
         }
     }
-    &SPEC_X11
+    None
+}
+
+/// Safe read-only active probe (`REPORT_VERSION` / `REPORT_DPI` via `REPORT_CTRL`) to elicit a
+/// `0x03 <model_byte>` notification or read unique DPI report tail bytes even when the mouse is idle.
+fn active_probe_dongle(device: &HidDevice) -> Option<&'static ModelSpec> {
+    if device
+        .send_feature_report(&[REPORT_CTRL, REPORT_VERSION, 8, 0, 0, 0, 0, 0])
+        .is_err()
+    {
+        return None;
+    }
+    if let Some(spec) = poll_model_byte(device, Duration::from_millis(DONGLE_PROBE_MS)) {
+        return Some(spec);
+    }
+    let mut ctrl = [0u8; 8];
+    ctrl[0] = REPORT_CTRL;
+    if device.get_feature_report(&mut ctrl).is_ok() && ctrl[1] == 1 {
+        let mut ver = [0u8; 8];
+        ver[0] = REPORT_VERSION;
+        let _ = device.get_feature_report(&mut ver);
+
+        if device
+            .send_feature_report(&[REPORT_CTRL, REPORT_DPI, DPI_LEN as u8, 0, 1, 0, 0, 0])
+            .is_ok()
+        {
+            if let Some(spec) = poll_model_byte(device, Duration::from_millis(DONGLE_PROBE_MS)) {
+                return Some(spec);
+            }
+            let mut ctrl_dpi = [0u8; 8];
+            ctrl_dpi[0] = REPORT_CTRL;
+            if device.get_feature_report(&mut ctrl_dpi).is_ok() && ctrl_dpi[1] == 1 {
+                let mut buf = [0u8; DPI_LEN];
+                buf[0] = REPORT_DPI;
+                if device.get_feature_report(&mut buf).is_ok()
+                    && validate_reply(REPORT_DPI, &buf).is_ok()
+                {
+                    if let Some(spec) = spec_from_dpi_report_tail(buf[49]) {
+                        return Some(spec);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Probe on the shared `1D57:FA60` dongle for a `0x03 <model_byte>` notification, falling back to
+/// safe read-only `GetFeature` queries and finally the cached dongle model.
+fn probe_dongle_spec(
+    device: &HidDevice,
+    product_string: Option<&str>,
+) -> (&'static ModelSpec, bool) {
+    if let Some(model) = preferred_model() {
+        DONGLE_HW_CONFIRMED.store(false, Ordering::Relaxed);
+        return (ModelSpec::for_model(model), false);
+    }
+    let dir = crate::profiles::default_config_dir();
+    if let Some(spec) = product_string.and_then(ModelSpec::from_product_string) {
+        crate::cache::save_dongle_model(&dir, VID, PID_DONGLE, spec.model);
+        DONGLE_HW_CONFIRMED.store(true, Ordering::Relaxed);
+        return (spec, true);
+    }
+    if let Some(spec) = poll_model_byte(device, Duration::from_millis(DONGLE_PROBE_MS)) {
+        crate::cache::save_dongle_model(&dir, VID, PID_DONGLE, spec.model);
+        DONGLE_HW_CONFIRMED.store(true, Ordering::Relaxed);
+        return (spec, true);
+    }
+    if let Some(spec) = active_probe_dongle(device) {
+        crate::cache::save_dongle_model(&dir, VID, PID_DONGLE, spec.model);
+        DONGLE_HW_CONFIRMED.store(true, Ordering::Relaxed);
+        return (spec, true);
+    }
+    DONGLE_HW_CONFIRMED.store(false, Ordering::Relaxed);
+    resolve_dongle_fallback(&dir, None, None)
 }
 
 pub fn detect(api: &HidApi) -> Vec<DetectedMouse> {
@@ -170,8 +267,8 @@ pub fn try_open(
         };
         let pid = info.product_id();
         let product_raw = info.product_string();
-        let spec = if let Some(spec) = ModelSpec::from_wired_pid(pid) {
-            spec
+        let (spec, dongle_hw_confirmed) = if let Some(spec) = ModelSpec::from_wired_pid(pid) {
+            (spec, true)
         } else {
             probe_dongle_spec(&device, product_raw)
         };
@@ -186,6 +283,7 @@ pub fn try_open(
             path,
             product,
             serial: info.serial_number().filter(|s| !s.is_empty()).map(String::from),
+            dongle_hw_confirmed,
             wrote: false,
             readback_supported: spec.strict_readback.then_some(true),
             warned_fallback: false,
@@ -213,12 +311,28 @@ pub fn read_battery(
             .read_timeout(&mut event, left.as_millis() as i32)?;
         let slice = &event[..n];
         if let Some(battery) = parse_battery_event(slice, mouse.spec, mouse.wireless()) {
+            if mouse.pid == PID_DONGLE {
+                crate::cache::save_dongle_model(
+                    &crate::profiles::default_config_dir(),
+                    VID,
+                    PID_DONGLE,
+                    mouse.spec.model,
+                );
+                DONGLE_HW_CONFIRMED.store(true, Ordering::Relaxed);
+            }
             return Ok(Some(battery));
         }
         // On the shared FA60 dongle without an explicit `--device`, decode by the event's own model byte.
         if mouse.pid == PID_DONGLE && preferred_model().is_none() {
             if let Some(spec) = extract_model_byte(slice).and_then(ModelSpec::from_model_byte) {
                 if let Some(battery) = parse_battery_event(slice, spec, mouse.wireless()) {
+                    crate::cache::save_dongle_model(
+                        &crate::profiles::default_config_dir(),
+                        VID,
+                        PID_DONGLE,
+                        spec.model,
+                    );
+                    DONGLE_HW_CONFIRMED.store(true, Ordering::Relaxed);
                     return Ok(Some(battery));
                 }
             }
@@ -357,6 +471,7 @@ pub struct Oem1d57Driver {
     path: String,
     product: String,
     serial: Option<String>,
+    dongle_hw_confirmed: bool,
     /// Set by any write: from then on the settings are read report by report, the way writes are
     /// verified.
     wrote: bool,
@@ -780,6 +895,17 @@ impl MouseDriver for Oem1d57Driver {
                 "yes (not yet hardware-verified)".into(),
             ));
         }
+        if self.pid == PID_DONGLE {
+            extra_details.push((
+                "Dongle model".into(),
+                if self.dongle_hw_confirmed {
+                    "confirmed"
+                } else {
+                    "fallback (unconfirmed)"
+                }
+                .into(),
+            ));
+        }
         if let Some(v) = version.filter(|v| v[0] == REPORT_VERSION) {
             extra_details.push(("Firmware".into(), format!("{:02X}{:02X}", v[2], v[3])));
         }
@@ -840,6 +966,7 @@ impl MouseDriver for Oem1d57Driver {
                 brightness: light.brightness(),
                 color_mask: 0,
             }),
+            battery: None,
         })
     }
 
@@ -1129,10 +1256,54 @@ mod tests {
             OemModel::X6
         );
         assert_eq!(
-            resolve_spec_static(models::PID_DONGLE, Some("2.4G Wireless Receiver")).model,
+            resolve_dongle_fallback(&dir, None, Some("2.4G Wireless Receiver"))
+                .0
+                .model,
             OemModel::X11
         );
         let _ = SPEC_V6;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dongle_fallback_prefers_cache_before_x11_and_validates_tail_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "mousectl_oem1d57_fallback_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Empty cache -> falls back to X11 (unconfirmed).
+        let (spec0, conf0) = resolve_dongle_fallback(&dir, None, None);
+        assert_eq!(spec0.model, OemModel::X11);
+        assert!(!conf0);
+
+        // Cached dongle model wins over X11 default.
+        crate::cache::save_dongle_model(&dir, VID, PID_DONGLE, OemModel::V6);
+        let (spec1, conf1) = resolve_dongle_fallback(&dir, None, None);
+        assert_eq!(spec1.model, OemModel::V6);
+        assert!(!conf1);
+
+        // Explicit product string confirms hardware.
+        let (spec2, conf2) = resolve_dongle_fallback(&dir, None, Some("ATTACK SHARK X6"));
+        assert_eq!(spec2.model, OemModel::X6);
+        assert!(conf2);
+
+        // Preferred override takes precedence over cache and product string.
+        let (spec3, conf3) =
+            resolve_dongle_fallback(&dir, Some(OemModel::DeluxM800Mini1), Some("ATTACK SHARK X6"));
+        assert_eq!(spec3.model, OemModel::DeluxM800Mini1);
+        assert!(!conf3);
+
+        // DPI report tail byte distinguishes X6 (0x01) and M800 Mini (0x03), leaving 0x02 ambiguous.
+        assert_eq!(spec_from_dpi_report_tail(0x01).unwrap().model, OemModel::X6);
+        assert_eq!(
+            spec_from_dpi_report_tail(0x03).unwrap().model,
+            OemModel::DeluxM800Mini
+        );
+        assert!(spec_from_dpi_report_tail(0x02).is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

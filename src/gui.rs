@@ -98,13 +98,19 @@ const COLOR_SUCCESS_BG: Color32 = theme::GREEN_DIM;
 const COLOR_ERROR: Color32 = theme::RED;
 const COLOR_WARN: Color32 = theme::YELLOW;
 const COLOR_WARN_BG: Color32 = theme::YELLOW_DIM;
-const BUTTON_NAMES: [&str; 6] = [
+const BUTTON_NAMES: [&str; 12] = [
     "Botão Esquerdo (Left)",
     "Botão Direito (Right)",
     "Clique do Scroll (Middle)",
     "Lateral Traseiro (Back)",
     "Lateral Frontal (Forward)",
     "Botão Superior (DPI)",
+    "Botão 7",
+    "Botão 8",
+    "Botão 9",
+    "Botão 10",
+    "Botão 11",
+    "Botão 12",
 ];
 
 const PRESET_SWATCHES: [(&str, RgbColor); 8] = [
@@ -158,13 +164,14 @@ impl NavSection {
             Self::Performance if caps.supports_dpi_shift() => "DPI, Shift & Polling".into(),
             Self::Performance => format!("{} estágios de DPI & Polling", caps.dpi_stage_count),
             Self::Assignments if caps.supports_g_shift() => {
-                format!("{} botões + 2a camada", caps.button_count)
+                format!("{} botões + 2ª camada", caps.button_count)
             }
             Self::Assignments => format!("{} botões", caps.button_count),
             Self::Lighting if caps.supports_native_lighting() => "Efeitos nativos & brilho".into(),
-            Self::Lighting => "Efeitos, 3 Zonas & Inativo".into(),
+            Self::Lighting if caps.supports_three_zone() => "Efeitos, 3 Zonas & Inativo".into(),
+            Self::Lighting => "Efeitos RGB".into(),
             // Mice without Flash profile slots have TOML profiles only.
-            Self::MemoryProfiles if caps.supports_native_lighting() || !caps.supports_free_rgb_color() => "Perfis TOML".into(),
+            Self::MemoryProfiles if !caps.supports_onboard_profiles() => "Perfis TOML".into(),
             Self::MemoryProfiles => "Slots Flash & TOML".into(),
         }
     }
@@ -960,7 +967,7 @@ impl MouseCtlApp {
                     }
                     // `last_profile.toml` is the Logitech restore snapshot (0x8100/0x8081); other
                     // vendors keep their configuration in the mouse's own memory.
-                    if m.driver_name() == "logitech-g203" {
+                    if driver::logitech_hidpp::is_logitech_driver(m.driver_name()) {
                         if let Err(e) = profiles::save_last_profile(&config) {
                             eprintln!("[mousectl][warn] falha ao salvar last_profile.toml: {e}");
                         }
@@ -1187,6 +1194,13 @@ impl MouseCtlApp {
         {
             self.section = NavSection::Performance;
         }
+        if info.battery.is_some() {
+            self.battery = info.battery;
+        } else if !info.caps.supports_battery()
+            && !driver::oem_1d57::models::is_oem_driver(&info.driver)
+        {
+            self.battery = None;
+        }
         if driver::oem_1d57::models::is_oem_driver(&info.driver) {
             match ButtonMap::load(&ButtonMap::cache_path()) {
                 Ok(map) => {
@@ -1239,16 +1253,17 @@ impl MouseCtlApp {
             self.polling_rate_hz = hz;
         }
 
+        let min_btn_len = info.caps.button_count.max(6);
         if !info.buttons.is_empty() {
             self.buttons = info.buttons.clone();
-            let defaults = default_g203_buttons();
-            while self.buttons.len() < 6 {
+            let defaults = driver::default_logitech_buttons(min_btn_len);
+            while self.buttons.len() < min_btn_len {
                 self.buttons.push(defaults[self.buttons.len()].clone());
             }
         }
         if !info.g_shift_buttons.is_empty() {
             self.g_shift_buttons = info.g_shift_buttons.clone();
-            while self.g_shift_buttons.len() < 6 {
+            while self.g_shift_buttons.len() < min_btn_len {
                 self.g_shift_buttons.push(ButtonAction::Disabled);
             }
         }
@@ -1536,7 +1551,11 @@ impl MouseCtlApp {
     fn compute_led_frame(&self, ctx: &egui::Context) -> LedFrame {
         let t = self.sim_time(ctx);
         let animated;
-        let frame = if self.is_x11() {
+        let frame = if !self.caps().supports_free_rgb_color() && !self.caps().supports_native_lighting()
+        {
+            animated = false;
+            LedFrame::off()
+        } else if self.is_x11() {
             if !self.is_native_led() {
                 animated = false;
                 LedFrame::off()
@@ -1798,6 +1817,7 @@ impl MouseCtlApp {
             .color(COLOR_MUTED),
         );
         let mut newly_selected = None;
+        let mut newly_selected_oem_model: Option<driver::oem_1d57::models::OemModel> = None;
         for m in &self.detected_mice {
             let key = (m.vendor_id, m.product_id);
             let active = self.selected_vid_pid == Some(key);
@@ -1811,7 +1831,7 @@ impl MouseCtlApp {
             } else if fantech {
                 ("Phantom II VX6", "F", FANTECH_RED)
             } else {
-                ("G203 LIGHTSYNC", "G", COLOR_ACCENT)
+                (m.model_hint, "G", COLOR_ACCENT)
             };
             let (status, scol) = if active && busy {
                 ("Sincronizando...", COLOR_WARN)
@@ -1820,7 +1840,9 @@ impl MouseCtlApp {
             } else {
                 ("Sem resposta", COLOR_ERROR)
             };
-            let battery = self.battery.filter(|_| active && x11);
+            let battery = self
+                .battery
+                .filter(|_| active && (x11 || self.caps().supports_battery()));
             let height = match (active, battery) {
                 (false, _) => 34.0,
                 (true, None) => 52.0,
@@ -1898,6 +1920,60 @@ impl MouseCtlApp {
                 );
                 theme::battery(p, row, b.percent, b.charging);
             }
+            if m.vendor_id == driver::oem_1d57::models::VID
+                && m.product_id == driver::oem_1d57::models::PID_DONGLE
+                && !driver::oem_1d57::is_dongle_hw_confirmed()
+            {
+                let current_model = self
+                    .device_info
+                    .as_ref()
+                    .and_then(|i| driver::oem_1d57::models::ModelSpec::from_driver_name(&i.driver))
+                    .map(|s| s.model)
+                    .or_else(driver::oem_1d57::preferred_model)
+                    .or_else(|| {
+                        driver::oem_1d57::models::ModelSpec::from_driver_name(m.driver_name)
+                            .map(|s| s.model)
+                    })
+                    .unwrap_or(driver::oem_1d57::models::OemModel::X11);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Modelo (1d57:fa60):")
+                        .size(10.5)
+                        .color(COLOR_MUTED),
+                );
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        for model in driver::oem_1d57::models::OemModel::ALL {
+                            let selected = current_model == model;
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    RichText::new(model.short_label()).size(10.5),
+                                )
+                                .clicked()
+                                && !selected
+                            {
+                                newly_selected_oem_model = Some(model);
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        if let Some(model) = newly_selected_oem_model {
+            driver::oem_1d57::set_preferred_model(Some(model));
+            cache::save_dongle_model(
+                &profiles::default_config_dir(),
+                driver::oem_1d57::models::VID,
+                driver::oem_1d57::models::PID_DONGLE,
+                model,
+            );
+            self.battery = None;
+            self.battery_polled = None;
+            self.device_info = None;
+            self.stale = false;
+            self.spawn_refresh(ctx);
         }
         if let Some(key) = newly_selected {
             self.selected_vid_pid = Some(key);
@@ -2832,12 +2908,12 @@ impl MouseCtlApp {
                         .clicked()
                     {
                         if is_gshift {
-                            self.g_shift_buttons = default_g203_g_shift_buttons();
+                            self.g_shift_buttons = vec![ButtonAction::Disabled; button_count.max(6)];
                         } else if x11 {
                             self.x11_map = ButtonMap::factory();
                             self.buttons = self.x11_map.actions[..button_count].to_vec();
                         } else if caps.supports_g_shift() {
-                            self.buttons = default_g203_buttons();
+                            self.buttons = driver::default_logitech_buttons(button_count.max(6));
                         } else {
                             // Plain factory mapping: Left, Right, Middle, Back, Forward.
                             for (b, code) in self.buttons.iter_mut().zip([
@@ -2922,7 +2998,11 @@ impl MouseCtlApp {
         // Selected Button Action Editor
         let idx = self.selected_button.min(button_count - 1);
         let btn_title = BUTTON_NAMES[idx];
-        let current_action = self.current_layer_buttons()[idx].clone();
+        let current_action = self
+            .current_layer_buttons()
+            .get(idx)
+            .cloned()
+            .unwrap_or(ButtonAction::Disabled);
 
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -4323,7 +4403,7 @@ impl MouseCtlApp {
             .map(|i| i.onboard_slots.clone())
             .unwrap_or_default();
 
-        if !native && !self.is_x11() {
+        if self.caps().supports_onboard_profiles() {
         card(ui, |ui| {
             ui.label(
                 RichText::new("Slots de Memória Interna do Mouse (Flash 0x8100)")

@@ -5,7 +5,7 @@
 //! ever displayed; nothing is written to a mouse from it.
 
 use crate::driver::delux_m800::PID_DONGLE_4K;
-use crate::driver::oem_1d57::models::{ModelSpec, PollingEncoding};
+use crate::driver::oem_1d57::models::{ModelSpec, OemModel, PollingEncoding};
 use crate::driver::oem_1d57::protocol::{Battery, POLLING_8K};
 use crate::driver::{
     fantech_vx6, DeviceInfo, DriverCaps, LightingEffect, NativeLedState, OnboardProfileConfig,
@@ -21,6 +21,34 @@ pub struct Cached {
 
 fn file_name(vid: u16, pid: u16) -> String {
     format!("gui-cache-{vid:04x}-{pid:04x}.toml")
+}
+
+fn dongle_model_file(vid: u16, pid: u16) -> String {
+    format!("dongle-model-{vid:04x}-{pid:04x}.toml")
+}
+
+pub fn save_dongle_model(dir: &Path, vid: u16, pid: u16, model: OemModel) {
+    let path = dir.join(dongle_model_file(vid, pid));
+    let content = format!("driver = \"{}\"\n", ModelSpec::for_model(model).driver_name);
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, content)) {
+        eprintln!("[mousectl][warn] could not write {}: {e}", path.display());
+    }
+}
+
+pub fn load_dongle_model(dir: &Path, vid: u16, pid: u16) -> Option<OemModel> {
+    let path = dir.join(dongle_model_file(vid, pid));
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Some(model) = content
+            .lines()
+            .find_map(|l| l.strip_prefix("driver = "))
+            .map(|v| v.trim().trim_matches('"'))
+            .and_then(ModelSpec::from_driver_name)
+            .map(|s| s.model)
+        {
+            return Some(model);
+        }
+    }
+    load(dir, Some((vid, pid))).and_then(|c| ModelSpec::from_driver_name(&c.info.driver).map(|s| s.model))
 }
 
 /// `lighting` is what the GUI knows is committed (it may be a RAM-only 3-Zone palette).
@@ -133,8 +161,15 @@ fn serialize(info: &DeviceInfo, lighting: Option<LightingEffect>, battery: Optio
             ),
         );
     }
-    if let Some(b) = battery {
+    if let Some(b) = battery.or(info.battery) {
         put("battery", format!("{},{}", b.percent, u8::from(b.charging)));
+    }
+    if crate::driver::logitech_hidpp::is_logitech_driver(&info.driver) {
+        put("dpi_range", format!("{},{}", info.dpi_range.0, info.dpi_range.1));
+        put("caps_rgb", u8::from(info.caps.supports_free_rgb_color()).to_string());
+        put("caps_three_zone", u8::from(info.caps.supports_three_zone()).to_string());
+        put("caps_battery", u8::from(info.caps.supports_battery()).to_string());
+        put("button_count", info.caps.button_count.to_string());
     }
     out
 }
@@ -153,13 +188,39 @@ fn parse(content: &str) -> Option<Cached> {
 
     let driver = one("driver")?.to_string();
     let oem_spec = ModelSpec::from_driver_name(&driver);
-    let caps = match driver.as_str() {
-        "logitech-g203" => DriverCaps::logitech_g203(),
+    let mut caps = match driver.as_str() {
+        "logitech-g203" | "logitech-hidpp" => DriverCaps::logitech_g203(),
         "fantech-vx6" => fantech_vx6::CAPS,
         _ => oem_spec.map(|s| s.caps)?,
     };
+    if crate::driver::logitech_hidpp::is_logitech_driver(&driver) {
+        if let Some(v) = one("caps_rgb") {
+            let has_rgb = v == "1";
+            caps.free_rgb_color = has_rgb;
+            caps.rgb_preview = has_rgb;
+            caps.idle_rgb = has_rgb;
+            if !has_rgb {
+                caps.three_zone = false;
+            }
+        }
+        if let Some(v) = one("caps_three_zone") {
+            caps.three_zone = v == "1";
+        }
+        if let Some(v) = one("caps_battery") {
+            caps.battery = v == "1";
+        }
+        if let Some(n) = one("button_count").and_then(|v| v.parse::<usize>().ok()) {
+            caps.button_count = n.clamp(1, 12);
+        }
+    }
     let dpi_range = match driver.as_str() {
         "fantech-vx6" => (fantech_vx6::snap_dpi(0), fantech_vx6::snap_dpi(u16::MAX)),
+        _ if crate::driver::logitech_hidpp::is_logitech_driver(&driver) => one("dpi_range")
+            .and_then(|v| {
+                let (lo, hi) = v.split_once(',')?;
+                Some((lo.parse().ok()?, hi.parse().ok()?))
+            })
+            .unwrap_or((200, 8000)),
         _ => oem_spec.map_or((200, 8000), |s| (s.dpi_min, s.dpi_max)),
     };
     let native_led = one("native").and_then(|v| {
@@ -242,7 +303,8 @@ fn parse(content: &str) -> Option<Cached> {
         } else {
             Vec::new()
         },
-        lighting_effect: (driver != "fantech-vx6").then_some(config.lighting),
+        lighting_effect: (driver != "fantech-vx6" && caps.supports_free_rgb_color())
+            .then_some(config.lighting),
         idle_lighting: config.idle_lighting,
         lighting_summary: None,
         extra_details: one("header")
@@ -251,6 +313,7 @@ fn parse(content: &str) -> Option<Cached> {
         caps,
         native_led,
         power,
+        battery: battery.filter(|_| caps.supports_battery()),
         driver,
     };
     Some(Cached { info, battery })
@@ -324,7 +387,69 @@ mod tests {
     }
 
     #[test]
+    fn logitech_hidpp_non_rgb_battery_round_trips() {
+        let text = "[[profiles]]\nname = \"c\"\npolling_rate_hz = 1000\ndpi_stages = [400, 800, 1600]\n\
+                    default_dpi_index = 1\nrgb_mode = \"off\"\nrgb_color = \"#000000\"\n\
+                    cache_driver = logitech-hidpp\ncache_product = PRO X SUPERLIGHT\ncache_vid = 1133\n\
+                    cache_pid = 50503\ncache_dpi_range = 100,25600\ncache_caps_rgb = 0\n\
+                    cache_caps_three_zone = 0\ncache_caps_battery = 1\ncache_button_count = 5\n\
+                    cache_battery = 76,0\n";
+        let sl = parse(text).unwrap();
+        assert_eq!(sl.info.dpi_range, (100, 25600));
+        assert!(!sl.info.caps.supports_free_rgb_color());
+        assert!(!sl.info.caps.supports_three_zone());
+        assert!(sl.info.caps.supports_battery());
+        assert!(sl.info.caps.supports_onboard_profiles());
+        assert_eq!(sl.info.caps.button_count, 5);
+        assert!(sl.info.lighting_effect.is_none());
+        assert_eq!(sl.info.battery.unwrap().percent, 76);
+
+        let again = parse(&serialize(&sl.info, None, sl.battery)).unwrap();
+        assert_eq!(again.info.dpi_range, (100, 25600));
+        assert!(!again.info.caps.supports_free_rgb_color());
+        assert!(again.info.caps.supports_battery());
+        assert_eq!(again.info.caps.button_count, 5);
+        assert_eq!(again.info.battery.unwrap().percent, 76);
+    }
+
+    #[test]
     fn unknown_driver_is_ignored() {
         assert!(parse("[[profiles]]\nname = \"c\"\ncache_driver = other\n").is_none());
+    }
+
+    #[test]
+    fn dongle_model_cache_round_trips_and_falls_back_to_gui_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "mousectl_dongle_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(load_dongle_model(&dir, 0x1D57, 0xFA60), None);
+
+        // Falls back to gui-cache-1d57-fa60.toml when dongle-model-* is absent.
+        let gui_cache = "[[profiles]]\nname = \"c\"\npolling_rate_hz = 1000\ndpi_stages = [800, 25000]\n\
+                         default_dpi_index = 1\nrgb_mode = \"off\"\nrgb_color = \"#000000\"\n\
+                         cache_driver = attackshark-v6\ncache_product = Attack Shark V6\n\
+                         cache_vid = 7511\ncache_pid = 64096\n";
+        std::fs::write(dir.join(file_name(0x1D57, 0xFA60)), gui_cache).unwrap();
+        assert_eq!(load_dongle_model(&dir, 0x1D57, 0xFA60), Some(OemModel::V6));
+
+        // Explicit dongle-model file takes precedence and round-trips.
+        save_dongle_model(&dir, 0x1D57, 0xFA60, OemModel::DeluxM800Mini2);
+        assert_eq!(
+            load_dongle_model(&dir, 0x1D57, 0xFA60),
+            Some(OemModel::DeluxM800Mini2)
+        );
+
+        // Invalid dongle-model falls back to gui-cache; removing gui-cache yields None.
+        std::fs::write(dir.join(dongle_model_file(0x1D57, 0xFA60)), "driver = \"unknown\"\n")
+            .unwrap();
+        assert_eq!(load_dongle_model(&dir, 0x1D57, 0xFA60), Some(OemModel::V6));
+        std::fs::remove_file(dir.join(file_name(0x1D57, 0xFA60))).unwrap();
+        assert_eq!(load_dongle_model(&dir, 0x1D57, 0xFA60), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,11 +1,16 @@
-use crate::driver::hidpp::{crc16_ccitt, HidppTransport};
+use crate::driver::hidpp::{crc16_ccitt, FeatureDescriptor, HidppTransport};
+use crate::driver::DriverCaps;
 use crate::error::{MouseError, Result};
 
-/// Well-known HID++ 2.0 feature IDs verified from `logi_nethidppio.dll`.
+/// Well-known HID++ 2.0 feature IDs verified from `logi_nethidppio.dll` and HID++ 2.0 specs.
 #[allow(dead_code)]
 pub const FEAT_IROOT: u16 = 0x0000;
+pub const FEAT_DEVICE_INFO: u16 = 0x0003;
 pub const FEAT_DEVICE_NAME: u16 = 0x0005;
+pub const FEAT_BATTERY_STATUS: u16 = 0x1000;
+pub const FEAT_UNIFIED_BATTERY: u16 = 0x1004;
 pub const FEAT_ADJUSTABLE_DPI: u16 = 0x2201;
+pub const FEAT_EXTENDED_ADJUSTABLE_DPI: u16 = 0x2202;
 pub const FEAT_REPORT_RATE: u16 = 0x8060;
 pub const FEAT_REPORT_RATE_EXT: u16 = 0x8061;
 pub const FEAT_COLOR_LED_EFFECTS: u16 = 0x8070;
@@ -49,6 +54,211 @@ pub struct OnboardProfilesInfo {
     pub device_connection: u8,
 }
 
+/// Device & firmware identity returned by `0x0003` (`DeviceInformation`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HidppDeviceInfo {
+    pub entity_count: u8,
+    pub unit_id: [u8; 4],
+    pub transport_mask: u16,
+    pub model_id: [u8; 6],
+    pub firmware_version: Option<String>,
+}
+
+/// Battery status decoded from `0x1000` (`BatteryLevelStatus`) or `0x1004` (`UnifiedBattery`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidppBattery {
+    pub percent: u8,
+    pub charging: bool,
+    pub status_label: &'static str,
+}
+
+/// Sensor DPI limits and step reported dynamically by `0x2201` / `0x2202`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DpiCapabilities {
+    pub min: u16,
+    pub max: u16,
+    pub step: u16,
+}
+
+/// Runtime catalog of HID++ 2.0 features supported by the connected Logitech device.
+#[derive(Debug, Clone, Default)]
+pub struct FeatureCatalog {
+    pub device_info: Option<FeatureDescriptor>,
+    pub device_name: Option<FeatureDescriptor>,
+    pub battery_status: Option<FeatureDescriptor>,
+    pub unified_battery: Option<FeatureDescriptor>,
+    pub adjustable_dpi: Option<FeatureDescriptor>,
+    pub extended_dpi: Option<FeatureDescriptor>,
+    pub report_rate: Option<FeatureDescriptor>,
+    pub report_rate_ext: Option<FeatureDescriptor>,
+    pub color_led_effects: Option<FeatureDescriptor>,
+    pub rgb_effects: Option<FeatureDescriptor>,
+    pub rgb_zones: Option<FeatureDescriptor>,
+    pub onboard_profiles: Option<FeatureDescriptor>,
+}
+
+impl FeatureCatalog {
+    /// Query `IRoot` (`0x0000`) to discover all known Logitech HID++ 2.0 features on this device.
+    pub fn discover(t: &mut HidppTransport) -> Result<Self> {
+        Ok(Self {
+            device_info: t.find_feature(FEAT_DEVICE_INFO)?,
+            device_name: t.find_feature(FEAT_DEVICE_NAME)?,
+            battery_status: t.find_feature(FEAT_BATTERY_STATUS)?,
+            unified_battery: t.find_feature(FEAT_UNIFIED_BATTERY)?,
+            adjustable_dpi: t.find_feature(FEAT_ADJUSTABLE_DPI)?,
+            extended_dpi: t.find_feature(FEAT_EXTENDED_ADJUSTABLE_DPI)?,
+            report_rate: t.find_feature(FEAT_REPORT_RATE)?,
+            report_rate_ext: t.find_feature(FEAT_REPORT_RATE_EXT)?,
+            color_led_effects: t.find_feature(FEAT_COLOR_LED_EFFECTS)?,
+            rgb_effects: t.find_feature(FEAT_RGB_EFFECTS)?,
+            rgb_zones: t.find_feature(FEAT_RGB_ZONES)?,
+            onboard_profiles: t.find_feature(FEAT_ONBOARD_PROFILES)?,
+        })
+    }
+
+    pub fn has_rgb(&self) -> bool {
+        self.color_led_effects.is_some()
+            || self.rgb_effects.is_some()
+            || self.rgb_zones.is_some()
+    }
+
+    pub fn has_three_zone(&self) -> bool {
+        self.rgb_zones.is_some()
+    }
+
+    pub fn has_battery(&self) -> bool {
+        self.unified_battery.is_some() || self.battery_status.is_some()
+    }
+
+    pub fn has_onboard_profiles(&self) -> bool {
+        self.onboard_profiles.is_some()
+    }
+
+    /// Translate discovered HID++ 2.0 features + onboard metadata into GUI/driver capabilities.
+    pub fn to_driver_caps(
+        &self,
+        ob_info: Option<&OnboardProfilesInfo>,
+        dpi_step: u16,
+    ) -> DriverCaps {
+        let has_rgb = self.has_rgb();
+        let has_three_zone = self.has_three_zone();
+        let has_ob = self.has_onboard_profiles();
+        let button_count = ob_info
+            .map(|o| usize::from(o.button_count).clamp(1, 12))
+            .unwrap_or(6);
+
+        DriverCaps {
+            three_zone: has_three_zone,
+            free_rgb_color: has_rgb,
+            rgb_preview: has_rgb,
+            idle_rgb: has_rgb && ob_info.is_none_or(|o| o.profile_format >= 4),
+            g_shift: has_ob,
+            dpi_shift: has_ob,
+            dpi_stage_count: if has_ob { 5 } else { 1 },
+            dpi_step: dpi_step.max(1),
+            button_count,
+            plain_buttons_only: false,
+            native_led_modes: &[],
+            native_speed_max: 0,
+            native_brightness_max: 0,
+            battery: self.has_battery(),
+            onboard_profiles: has_ob,
+        }
+    }
+
+    /// Return `(label, index, version)` tuples for every discovered feature.
+    pub fn summary_entries(&self) -> Vec<(&'static str, FeatureDescriptor)> {
+        let mut out = Vec::new();
+        for (label, feat) in [
+            ("0x0003 DeviceInfo", self.device_info),
+            ("0x0005 DeviceName", self.device_name),
+            ("0x1000 BatteryStatus", self.battery_status),
+            ("0x1004 UnifiedBattery", self.unified_battery),
+            ("0x2201 AdjustableDPI", self.adjustable_dpi),
+            ("0x2202 ExtendedDPI", self.extended_dpi),
+            ("0x8060 ReportRate", self.report_rate),
+            ("0x8061 ReportRateExtended", self.report_rate_ext),
+            ("0x8070 ColorLEDEffects", self.color_led_effects),
+            ("0x8071 RGBEffects", self.rgb_effects),
+            ("0x8081 RGBZones", self.rgb_zones),
+            ("0x8100 OnboardProfiles", self.onboard_profiles),
+        ] {
+            if let Some(d) = feat {
+                out.push((label, d));
+            }
+        }
+        out
+    }
+}
+
+/// Parse `0x0003::getDeviceInfo` (`func 0`) payload.
+pub fn parse_f0003_device_info(resp: &[u8]) -> Result<HidppDeviceInfo> {
+    if resp.len() < 7 {
+        return Err(MouseError::Protocol(
+            "Short 0x0003 getDeviceInfo response".into(),
+        ));
+    }
+    let mut unit_id = [0u8; 4];
+    unit_id.copy_from_slice(&resp[1..5]);
+    let transport_mask = u16::from_be_bytes([resp[5], resp[6]]);
+    let mut model_id = [0u8; 6];
+    if resp.len() >= 13 {
+        model_id.copy_from_slice(&resp[7..13]);
+    }
+    Ok(HidppDeviceInfo {
+        entity_count: resp[0],
+        unit_id,
+        transport_mask,
+        model_id,
+        firmware_version: None,
+    })
+}
+
+/// Parse `0x0003::getFwInfo` (`func 1`) payload into `(entity_type, version_string)`.
+pub fn parse_f0003_fw_entity(resp: &[u8]) -> Option<(u8, String)> {
+    if resp.len() < 8 {
+        return None;
+    }
+    let entity_type = resp[0] & 0x0F;
+    let prefix: String = resp[1..4]
+        .iter()
+        .copied()
+        .filter(|b| b.is_ascii_graphic())
+        .map(char::from)
+        .collect();
+    let major = resp[4];
+    let minor = resp[5];
+    let build = u16::from_be_bytes([resp[6], resp[7]]);
+    let formatted = if prefix.is_empty() {
+        format!("{major:02X}.{minor:02X}.{build:04X}")
+    } else {
+        format!("{prefix} {major:02X}.{minor:02X}_B{build:04X}")
+    };
+    Some((entity_type, formatted))
+}
+
+/// Query `0x0003` (`DeviceInformation`): entity count, unit ID, model ID, and main FW version.
+pub fn f0003_get_device_info(t: &mut HidppTransport) -> Result<Option<HidppDeviceInfo>> {
+    let Some(feat) = t.find_feature(FEAT_DEVICE_INFO)? else {
+        return Ok(None);
+    };
+    let resp = t.request(feat.index, 0x00, &[], false)?;
+    let mut info = parse_f0003_device_info(&resp)?;
+    for entity_idx in 0..info.entity_count.min(8) {
+        if let Ok(fw_resp) = t.request(feat.index, 0x01, &[entity_idx], false) {
+            if let Some((etype, ver)) = parse_f0003_fw_entity(&fw_resp) {
+                if etype == 0 {
+                    info.firmware_version = Some(ver);
+                    break;
+                } else if info.firmware_version.is_none() {
+                    info.firmware_version = Some(ver);
+                }
+            }
+        }
+    }
+    Ok(Some(info))
+}
+
 /// Device name via `0x0005` (`feature_0005.get_device_name`).
 pub fn get_device_name(t: &mut HidppTransport) -> Result<Option<String>> {
     let Some(feat) = t.find_feature(FEAT_DEVICE_NAME)? else {
@@ -73,6 +283,203 @@ pub fn get_device_name(t: &mut HidppTransport) -> Result<Option<String>> {
         .trim_end_matches('\0')
         .to_string();
     Ok(Some(s))
+}
+
+/// Device type via `0x0005` (`getDeviceType`, `func 2`).
+pub fn get_device_type(t: &mut HidppTransport) -> Result<Option<u8>> {
+    let Some(feat) = t.find_feature(FEAT_DEVICE_NAME)? else {
+        return Ok(None);
+    };
+    let resp = t.request(feat.index, 0x02, &[], false)?;
+    Ok(resp.first().copied())
+}
+
+/// Parse `0x1000` (`BatteryLevelStatus::GetBatteryLevelStatus`) response.
+pub fn parse_f1000_battery(resp: &[u8]) -> Result<HidppBattery> {
+    if resp.len() < 3 {
+        return Err(MouseError::Protocol(
+            "Short 0x1000 GetBatteryLevelStatus response".into(),
+        ));
+    }
+    let percent = resp[0].min(100);
+    let status = resp[2];
+    let charging = matches!(status, 1 | 2 | 4);
+    let status_label = match status {
+        0 => "Descarregando",
+        1 => "Carregando",
+        2 => "Carga final",
+        3 => "Carga completa",
+        4 => "Carga lenta",
+        5..=7 => "Erro de bateria",
+        _ => "Desconhecido",
+    };
+    Ok(HidppBattery {
+        percent,
+        charging,
+        status_label,
+    })
+}
+
+/// Parse `0x1004` (`UnifiedBattery::get_status`) response.
+pub fn parse_f1004_battery(resp: &[u8]) -> Result<HidppBattery> {
+    if resp.len() < 3 {
+        return Err(MouseError::Protocol(
+            "Short 0x1004 UnifiedBattery get_status response".into(),
+        ));
+    }
+    let mut percent = resp[0].min(100);
+    if percent == 0 {
+        let level_mask = resp[1];
+        if (level_mask & 0x08) != 0 {
+            percent = 100;
+        } else if (level_mask & 0x04) != 0 {
+            percent = 50;
+        } else if (level_mask & 0x02) != 0 {
+            percent = 20;
+        }
+    }
+    let status = resp[2];
+    let charging = matches!(status, 1 | 2);
+    let status_label = match status {
+        0 => "Descarregando",
+        1 => "Carregando",
+        2 => "Carga lenta",
+        3 => "Carga completa",
+        4 => "Erro de carga",
+        _ => "Desconhecido",
+    };
+    Ok(HidppBattery {
+        percent,
+        charging,
+        status_label,
+    })
+}
+
+/// Query battery via `0x1000` (`BatteryLevelStatus`, `func 0`).
+pub fn f1000_get_battery_status(t: &mut HidppTransport) -> Result<HidppBattery> {
+    let feat = t.require_feature(FEAT_BATTERY_STATUS)?;
+    let resp = t.request(feat.index, 0x00, &[], false)?;
+    parse_f1000_battery(&resp)
+}
+
+/// Query battery via `0x1004` (`UnifiedBattery`, `func 1`).
+pub fn f1004_get_unified_battery(t: &mut HidppTransport) -> Result<HidppBattery> {
+    let feat = t.require_feature(FEAT_UNIFIED_BATTERY)?;
+    let resp = t.request(feat.index, 0x01, &[], false)?;
+    parse_f1004_battery(&resp)
+}
+
+/// Read battery using whichever HID++ 2.0 battery feature (`0x1004` or `0x1000`) is available.
+pub fn read_hidpp_battery(t: &mut HidppTransport) -> Result<Option<HidppBattery>> {
+    if t.find_feature(FEAT_UNIFIED_BATTERY)?.is_some() {
+        return Ok(Some(f1004_get_unified_battery(t)?));
+    }
+    if t.find_feature(FEAT_BATTERY_STATUS)?.is_some() {
+        return Ok(Some(f1000_get_battery_status(t)?));
+    }
+    Ok(None)
+}
+
+/// Parse `0x2201::getSensorDpiList` (`func 1`) response (`resp[0] = sensor_idx`, followed by
+/// big-endian `u16` DPI values and optional `0xE000 + step` marker, terminated by `0x0000`).
+pub fn parse_f2201_dpi_list(resp: &[u8]) -> Option<DpiCapabilities> {
+    if resp.len() < 3 {
+        return None;
+    }
+    let mut dpis = Vec::new();
+    let mut step = None;
+    for chunk in resp[1..].chunks_exact(2) {
+        let val = u16::from_be_bytes([chunk[0], chunk[1]]);
+        if val == 0 {
+            break;
+        }
+        if val >= 0xE000 {
+            let s = val - 0xE000;
+            if s > 0 {
+                step = Some(s);
+            }
+        } else {
+            dpis.push(val);
+        }
+    }
+    if dpis.is_empty() {
+        return None;
+    }
+    dpis.sort_unstable();
+    dpis.dedup();
+    let min = *dpis.first()?;
+    let max = *dpis.last()?;
+    let resolved_step = step.unwrap_or_else(|| {
+        dpis.windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|&d| d > 0)
+            .min()
+            .unwrap_or(50)
+    });
+    Some(DpiCapabilities {
+        min,
+        max,
+        step: resolved_step.max(1),
+    })
+}
+
+/// Feature `0x2201` (`AdjustableDPI`): query sensor min/max/step (`func 1`).
+pub fn f2201_get_sensor_dpi_list(
+    t: &mut HidppTransport,
+    sensor_idx: u8,
+) -> Result<Option<DpiCapabilities>> {
+    let Some(feat) = t.find_feature(FEAT_ADJUSTABLE_DPI)? else {
+        return Ok(None);
+    };
+    let resp = t.request(feat.index, 0x01, &[sensor_idx], false)?;
+    Ok(parse_f2201_dpi_list(&resp))
+}
+
+/// Feature `0x2202` (`ExtendedAdjustableDPI`): query sensor min/max/step (`func 1`).
+pub fn f2202_get_sensor_dpi_range(
+    t: &mut HidppTransport,
+    sensor_idx: u8,
+) -> Result<Option<DpiCapabilities>> {
+    let Some(feat) = t.find_feature(FEAT_EXTENDED_ADJUSTABLE_DPI)? else {
+        return Ok(None);
+    };
+    let resp = t.request(feat.index, 0x01, &[sensor_idx], false)?;
+    if let Some(parsed) = parse_f2201_dpi_list(&resp) {
+        return Ok(Some(parsed));
+    }
+    if resp.len() >= 7 {
+        let min = u16::from_be_bytes([resp[1], resp[2]]);
+        let max = u16::from_be_bytes([resp[3], resp[4]]);
+        let step = u16::from_be_bytes([resp[5], resp[6]]);
+        if min > 0 && max >= min && step > 0 {
+            return Ok(Some(DpiCapabilities { min, max, step }));
+        }
+    }
+    Ok(Some(DpiCapabilities {
+        min: 100,
+        max: 32000,
+        step: 50,
+    }))
+}
+
+/// Feature `0x2202` (`ExtendedAdjustableDPI`): get current sensor X DPI (`func 5`).
+pub fn f2202_get_sensor_dpi(t: &mut HidppTransport, sensor_idx: u8) -> Result<u16> {
+    let feat = t.require_feature(FEAT_EXTENDED_ADJUSTABLE_DPI)?;
+    let resp = t.request(feat.index, 0x05, &[sensor_idx], false)?;
+    if resp.len() < 3 {
+        return Err(MouseError::Protocol(
+            "Short 0x2202 getSensorDpi response".into(),
+        ));
+    }
+    Ok(u16::from_be_bytes([resp[1], resp[2]]))
+}
+
+/// Feature `0x2202` (`ExtendedAdjustableDPI`): set live sensor DPI (`func 6`).
+pub fn f2202_set_sensor_dpi(t: &mut HidppTransport, sensor_idx: u8, dpi: u16) -> Result<()> {
+    let feat = t.require_feature(FEAT_EXTENDED_ADJUSTABLE_DPI)?;
+    let [hi, lo] = dpi.to_be_bytes();
+    t.request(feat.index, 0x06, &[sensor_idx, hi, lo, hi, lo, 0x00], true)?;
+    Ok(())
 }
 
 /// Feature `0x2201` (`AdjustableDPI`): get current & default sensor DPI (`func 2`).
@@ -101,6 +508,86 @@ pub fn f2201_set_sensor_dpi(
     let [hi, lo] = dpi.to_be_bytes();
     t.request(feat.index, 0x03, &[sensor_idx, hi, lo, level], true)?;
     Ok(())
+}
+
+/// Parse `0x8060::getReportRateList` (`func 0`) bitmask into ascending Hz values.
+/// Bit 0 = 1 ms (1000 Hz), bit 1 = 2 ms (500 Hz), bit 3 = 4 ms (250 Hz), bit 7 = 8 ms (125 Hz).
+pub fn parse_f8060_rate_mask(mask: u8) -> Vec<u16> {
+    let mut rates = Vec::new();
+    for (bit, hz) in [(7, 125), (3, 250), (1, 500), (0, 1000)] {
+        if (mask & (1 << bit)) != 0 {
+            rates.push(hz);
+        }
+    }
+    rates
+}
+
+/// Parse `0x8061::getReportRateList` (`func 0`) bitmask (bits `0..=6` -> `125..=8000 Hz`).
+pub fn parse_f8061_rate_mask(mask: u16) -> Vec<u16> {
+    const TABLE: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
+    let mut rates = Vec::new();
+    for (bit, &hz) in TABLE.iter().enumerate() {
+        if (mask & (1u16 << bit)) != 0 {
+            rates.push(hz);
+        }
+    }
+    rates
+}
+
+/// Query supported polling rates via `0x8060` (`func 0`).
+pub fn f8060_get_report_rate_list(t: &mut HidppTransport) -> Result<Vec<u16>> {
+    let Some(feat) = t.find_feature(FEAT_REPORT_RATE)? else {
+        return Ok(Vec::new());
+    };
+    let resp = t.request(feat.index, 0x00, &[], false)?;
+    Ok(resp
+        .first()
+        .copied()
+        .map(parse_f8060_rate_mask)
+        .unwrap_or_default())
+}
+
+/// Query supported polling rates via `0x8061` (`func 0`).
+pub fn f8061_get_report_rate_list(t: &mut HidppTransport) -> Result<Vec<u16>> {
+    let Some(feat) = t.find_feature(FEAT_REPORT_RATE_EXT)? else {
+        return Ok(Vec::new());
+    };
+    let resp = t.request(feat.index, 0x00, &[], false)?;
+    let mask = if resp.len() >= 2 {
+        let be = u16::from_be_bytes([resp[0], resp[1]]);
+        if (be & 0x007F) != 0 {
+            be
+        } else {
+            u16::from(resp[0])
+        }
+    } else {
+        u16::from(resp.first().copied().unwrap_or(0))
+    };
+    Ok(parse_f8061_rate_mask(mask))
+}
+
+/// Feature `0x8061` (`ExtendedAdjustableReportRate`): set report rate (`func 2`).
+/// Index `0..=6` maps to `125, 250, 500, 1000, 2000, 4000, 8000 Hz`.
+pub fn f8061_set_report_rate_hz(t: &mut HidppTransport, hz: u16) -> Result<bool> {
+    let Some(feat) = t.find_feature(FEAT_REPORT_RATE_EXT)? else {
+        return Ok(false);
+    };
+    let idx: u8 = match hz {
+        125 => 0,
+        250 => 1,
+        500 => 2,
+        1000 => 3,
+        2000 => 4,
+        4000 => 5,
+        8000 => 6,
+        _ => {
+            return Err(MouseError::InvalidArgument(format!(
+                "Unsupported 0x8061 polling rate {hz} Hz"
+            )));
+        }
+    };
+    t.request(feat.index, 0x02, &[idx], false)?;
+    Ok(true)
 }
 
 /// Feature `0x8060` (`ReportRate`, legacy live report rate): set report rate in ms (`func 2`).
@@ -455,4 +942,171 @@ pub fn f8100_set_active_dpi_index(t: &mut HidppTransport, index: u8) -> Result<(
     let feat = t.require_feature(FEAT_ONBOARD_PROFILES)?;
     t.request(feat.index, 0x0C, &[index], false)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc(feature_id: u16, index: u8) -> Option<FeatureDescriptor> {
+        Some(FeatureDescriptor {
+            feature_id,
+            index,
+            flags: 0,
+            version: 0,
+        })
+    }
+
+    fn ob_info(profile_format: u8, button_count: u8) -> OnboardProfilesInfo {
+        OnboardProfilesInfo {
+            memory_model: 1,
+            profile_format,
+            macro_format: 1,
+            profile_count: 5,
+            profile_count_oob: 1,
+            button_count,
+            sector_count: 16,
+            sector_size: 256,
+            mechanical_layout: 0,
+            device_connection: 0,
+        }
+    }
+
+    #[test]
+    fn parses_f0003_device_and_fw_info() {
+        let info = parse_f0003_device_info(&[
+            0x02, 0x12, 0x34, 0x56, 0x78, 0x00, 0x04, 0x40, 0x93, 0x00, 0x00, 0x00, 0x00,
+        ])
+        .unwrap();
+        assert_eq!(info.entity_count, 2);
+        assert_eq!(info.unit_id, [0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(info.transport_mask, 0x0004);
+        assert_eq!(info.model_id[..2], [0x40, 0x93]);
+
+        let (etype, ver) =
+            parse_f0003_fw_entity(&[0x00, b'R', b'Q', b'M', 0x42, 0x01, 0x00, 0x14]).unwrap();
+        assert_eq!(etype, 0);
+        assert_eq!(ver, "RQM 42.01_B0014");
+    }
+
+    #[test]
+    fn parses_f1000_and_f1004_battery_levels() {
+        let b1000 = parse_f1000_battery(&[75, 50, 0]).unwrap();
+        assert_eq!(b1000.percent, 75);
+        assert!(!b1000.charging);
+
+        let b1000_chg = parse_f1000_battery(&[82, 90, 1]).unwrap();
+        assert_eq!(b1000_chg.percent, 82);
+        assert!(b1000_chg.charging);
+
+        let b1004 = parse_f1004_battery(&[64, 0x04, 0, 0]).unwrap();
+        assert_eq!(b1004.percent, 64);
+        assert!(!b1004.charging);
+
+        let b1004_chg = parse_f1004_battery(&[99, 0x08, 1, 1]).unwrap();
+        assert_eq!(b1004_chg.percent, 99);
+        assert!(b1004_chg.charging);
+    }
+
+    #[test]
+    fn parses_f2201_dpi_ranges_and_discrete_lists() {
+        // Range: 100..25600 step 50 (0xE032)
+        let hero_25k = [0x00, 0x00, 0x64, 0xE0, 0x32, 0x64, 0x00, 0x00, 0x00];
+        assert_eq!(
+            parse_f2201_dpi_list(&hero_25k),
+            Some(DpiCapabilities {
+                min: 100,
+                max: 25600,
+                step: 50,
+            })
+        );
+
+        // Discrete list: 400, 800, 1600, 3200
+        let discrete = [0x00, 0x01, 0x90, 0x03, 0x20, 0x06, 0x40, 0x0C, 0x80, 0x00, 0x00];
+        assert_eq!(
+            parse_f2201_dpi_list(&discrete),
+            Some(DpiCapabilities {
+                min: 400,
+                max: 3200,
+                step: 400,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_f8060_and_f8061_polling_rate_masks() {
+        assert_eq!(parse_f8060_rate_mask(0x8B), vec![125, 250, 500, 1000]);
+        assert_eq!(parse_f8060_rate_mask(0x01), vec![1000]);
+        assert_eq!(
+            parse_f8061_rate_mask(0x007F),
+            vec![125, 250, 500, 1000, 2000, 4000, 8000]
+        );
+        assert_eq!(parse_f8061_rate_mask(0x000F), vec![125, 250, 500, 1000]);
+    }
+
+    #[test]
+    fn feature_catalog_maps_dynamic_caps_per_model() {
+        // 1. G203 LIGHTSYNC must match DriverCaps::logitech_g203() byte-for-byte
+        let g203 = FeatureCatalog {
+            device_name: desc(FEAT_DEVICE_NAME, 1),
+            adjustable_dpi: desc(FEAT_ADJUSTABLE_DPI, 2),
+            report_rate: desc(FEAT_REPORT_RATE, 3),
+            rgb_effects: desc(FEAT_RGB_EFFECTS, 4),
+            rgb_zones: desc(FEAT_RGB_ZONES, 5),
+            onboard_profiles: desc(FEAT_ONBOARD_PROFILES, 6),
+            ..Default::default()
+        };
+        assert_eq!(
+            g203.to_driver_caps(Some(&ob_info(4, 6)), 50),
+            DriverCaps::logitech_g203()
+        );
+
+        // 2. G Pro X Superlight / G305: no RGB, has Battery, 5 or 6 buttons
+        let superlight = FeatureCatalog {
+            device_info: desc(FEAT_DEVICE_INFO, 1),
+            device_name: desc(FEAT_DEVICE_NAME, 2),
+            unified_battery: desc(FEAT_UNIFIED_BATTERY, 3),
+            adjustable_dpi: desc(FEAT_ADJUSTABLE_DPI, 4),
+            report_rate: desc(FEAT_REPORT_RATE, 5),
+            onboard_profiles: desc(FEAT_ONBOARD_PROFILES, 6),
+            ..Default::default()
+        };
+        let sl_caps = superlight.to_driver_caps(Some(&ob_info(7, 5)), 50);
+        assert!(!sl_caps.supports_free_rgb_color());
+        assert!(!sl_caps.supports_three_zone());
+        assert!(!sl_caps.supports_rgb_preview());
+        assert!(!sl_caps.supports_idle_rgb());
+        assert!(sl_caps.supports_battery());
+        assert!(sl_caps.supports_onboard_profiles());
+        assert_eq!(sl_caps.button_count, 5);
+
+        let g305 = FeatureCatalog {
+            battery_status: desc(FEAT_BATTERY_STATUS, 3),
+            adjustable_dpi: desc(FEAT_ADJUSTABLE_DPI, 4),
+            report_rate: desc(FEAT_REPORT_RATE, 5),
+            onboard_profiles: desc(FEAT_ONBOARD_PROFILES, 6),
+            ..Default::default()
+        };
+        let g305_caps = g305.to_driver_caps(Some(&ob_info(4, 6)), 50);
+        assert!(!g305_caps.supports_free_rgb_color());
+        assert!(g305_caps.supports_battery());
+        assert_eq!(g305_caps.button_count, 6);
+
+        // 3. G502 HERO: RGB (no 3-zone), no battery, 11 buttons
+        let g502 = FeatureCatalog {
+            device_info: desc(FEAT_DEVICE_INFO, 1),
+            device_name: desc(FEAT_DEVICE_NAME, 2),
+            adjustable_dpi: desc(FEAT_ADJUSTABLE_DPI, 3),
+            report_rate: desc(FEAT_REPORT_RATE, 4),
+            rgb_effects: desc(FEAT_RGB_EFFECTS, 5),
+            onboard_profiles: desc(FEAT_ONBOARD_PROFILES, 6),
+            ..Default::default()
+        };
+        let g502_caps = g502.to_driver_caps(Some(&ob_info(6, 11)), 50);
+        assert!(g502_caps.supports_free_rgb_color());
+        assert!(!g502_caps.supports_three_zone());
+        assert!(!g502_caps.supports_battery());
+        assert!(g502_caps.supports_onboard_profiles());
+        assert_eq!(g502_caps.button_count, 11);
+    }
 }

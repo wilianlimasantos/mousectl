@@ -3,7 +3,7 @@ pub mod attack_shark_x11_buttons;
 pub mod delux_m800;
 pub mod fantech_vx6;
 pub mod hidpp;
-pub mod logitech_g203;
+pub mod logitech_hidpp;
 pub mod oem_1d57;
 
 use crate::error::{MouseError, Result};
@@ -147,6 +147,10 @@ pub struct DriverCaps {
     pub native_speed_max: u8,
     /// Highest brightness value for native modes (`0` = no brightness control).
     pub native_brightness_max: u8,
+    /// Whether this device exposes battery status (HID++ `0x1000`/`0x1004` or OEM `0x03`).
+    pub battery: bool,
+    /// Whether this device supports Logitech `0x8100` onboard flash profile slots.
+    pub onboard_profiles: bool,
 }
 
 impl DriverCaps {
@@ -176,6 +180,12 @@ impl DriverCaps {
     pub fn supports_native_lighting(&self) -> bool {
         !self.native_led_modes.is_empty()
     }
+    pub fn supports_battery(&self) -> bool {
+        self.battery
+    }
+    pub fn supports_onboard_profiles(&self) -> bool {
+        self.onboard_profiles
+    }
 
     /// Capabilities of the Logitech G203 LIGHTSYNC (also the default before a mouse is read).
     pub const fn logitech_g203() -> Self {
@@ -193,6 +203,8 @@ impl DriverCaps {
             native_led_modes: &[],
             native_speed_max: 0,
             native_brightness_max: 0,
+            battery: false,
+            onboard_profiles: true,
         }
     }
 }
@@ -772,6 +784,17 @@ pub fn default_g203_buttons() -> Vec<ButtonAction> {
     ]
 }
 
+/// Default `count` button actions for generalized Logitech HID++ mice.
+pub fn default_logitech_buttons(count: usize) -> Vec<ButtonAction> {
+    let mut base = default_g203_buttons();
+    if count <= base.len() {
+        base.truncate(count);
+    } else {
+        base.resize(count, ButtonAction::Disabled);
+    }
+    base
+}
+
 /// Default 6 G-Shift layer actions for Logitech G203 (unbound / Disabled until customized).
 pub fn default_g203_g_shift_buttons() -> Vec<ButtonAction> {
     vec![ButtonAction::Disabled; 6]
@@ -834,6 +857,8 @@ pub struct DeviceInfo {
     pub native_led: Option<NativeLedState>,
     /// Sleep / debounce values, for mice that store them.
     pub power: Option<PowerSettings>,
+    /// Wireless battery state (HID++ `0x1000`/`0x1004` when available on device read).
+    pub battery: Option<oem_1d57::protocol::Battery>,
 }
 
 /// Outcome of one restore-guard tick (see `MouseDriver::guard_tick`).
@@ -1047,11 +1072,13 @@ pub trait MouseDriver {
 pub fn detect_mice() -> Result<Vec<DetectedMouse>> {
     let api = HidApi::new()?;
     let mut found = Vec::new();
-    found.extend(logitech_g203::detect(&api));
+    found.extend(logitech_hidpp::detect(&api));
     found.extend(fantech_vx6::detect(&api));
     // Keep Attack Shark / Delux OEM 1D57 last: it must not take over as the default mouse.
     found.extend(delux_m800::detect(&api));
     found.extend(oem_1d57::detect(&api));
+    #[cfg(feature = "ble")]
+    found.extend(oem_1d57::ble::detect(&api));
     Ok(found)
 }
 
@@ -1098,7 +1125,9 @@ pub fn resolve_device_selector(sel: &str) -> Result<(u16, u16)> {
             });
     }
     let alias_matches = |m: &DetectedMouse| match s.as_str() {
-        "g203" | "g102" | "logitech" => m.driver_name == "logitech-g203",
+        "g203" | "g102" | "logitech" | "logitech-hidpp" => {
+            logitech_hidpp::is_logitech_driver(m.driver_name)
+        }
         "vx6" | "fantech" | "phantom" | "phantom2" => m.driver_name == "fantech-vx6",
         "x11" => m.driver_name == oem_1d57::models::DRIVER_X11,
         "x6" => m.driver_name == oem_1d57::models::DRIVER_X6,
@@ -1137,6 +1166,28 @@ pub fn read_oem_battery(
     }
 }
 
+/// Read battery from Logitech HID++ (`0x1004`/`0x1000`) when supported, or listen on OEM `1D57`.
+pub fn read_battery(
+    filter_vid: Option<u16>,
+    filter_pid: Option<u16>,
+    timeout: std::time::Duration,
+) -> Result<Option<oem_1d57::protocol::Battery>> {
+    if filter_vid.is_none() || filter_vid == Some(hidpp::LOGITECH_VID) {
+        if let Ok(api) = HidApi::new() {
+            if let Ok(Some(mut driver)) = logitech_hidpp::try_open(&api, filter_vid, filter_pid, true)
+            {
+                if let Some(b) = driver.info()?.battery {
+                    return Ok(Some(b));
+                }
+                if filter_vid == Some(hidpp::LOGITECH_VID) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    read_oem_battery(filter_vid, filter_pid, timeout)
+}
+
 /// Open the first matching supported mouse (optionally filtered by VID/PID).
 pub fn open_mouse(filter_vid: Option<u16>, filter_pid: Option<u16>) -> Result<Box<dyn MouseDriver>> {
     open_mouse_with(filter_vid, filter_pid, true)
@@ -1159,7 +1210,7 @@ fn open_mouse_with(
     let api = HidApi::new()?;
     let mut failure = None;
 
-    match logitech_g203::try_open(&api, filter_vid, filter_pid, hold_hw_lock) {
+    match logitech_hidpp::try_open(&api, filter_vid, filter_pid, hold_hw_lock) {
         Ok(Some(driver)) => return Ok(Box::new(driver)),
         Ok(None) => {}
         Err(e) => keep_failure(&mut failure, e),
@@ -1179,6 +1230,13 @@ fn open_mouse_with(
 
     match oem_1d57::try_open(&api, filter_vid, filter_pid, hold_hw_lock) {
         Ok(Some(driver)) => return Ok(Box::new(driver)),
+        Ok(None) => {}
+        Err(e) => keep_failure(&mut failure, e),
+    }
+
+    #[cfg(feature = "ble")]
+    match oem_1d57::ble::try_open(&api, filter_vid, filter_pid) {
+        Ok(Some(driver)) => return Ok(driver),
         Ok(None) => {}
         Err(e) => keep_failure(&mut failure, e),
     }
