@@ -6,12 +6,13 @@
 
 [🇧🇷 Leia em Português (README.pt-BR.md)](README.pt-BR.md)
 
+[![Release v1.1.1](https://img.shields.io/badge/release-v1.1.1-blue?logo=github)](https://github.com/wilianlimasantos/mousectl/releases/tag/v1.1.1)
 ![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-udev%20%2B%20hidraw-FCC624?logo=linux&logoColor=black)
 ![HID++ 2.0](https://img.shields.io/badge/protocol-HID%2B%2B%202.0-00B8FC)
 ![Logitech G203 LIGHTSYNC](https://img.shields.io/badge/Logitech-G203%20LIGHTSYNC-00C8FF?logo=logitech&logoColor=white)
 ![Fantech Phantom II VX6](https://img.shields.io/badge/Fantech-Phantom%20II%20VX6-E4002B)
-![Attack Shark X11](https://img.shields.io/badge/Attack%20Shark-X11%20(new%2C%20experimental)-FF8C00)
+![Attack Shark X11](https://img.shields.io/badge/Attack%20Shark-X11%20%2F%20OEM%201D57-FF8C00)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
 </div>
@@ -24,13 +25,13 @@
 
 ## ✨ Overview
 
-> 🆕 **New:** [Attack Shark X11](#-attack-shark-x11-experimental) support (USB cable and 2.4 GHz receiver), still experimental.
+> 🆕 **Release [v1.1.1](https://github.com/wilianlimasantos/mousectl/releases/tag/v1.1.1):** automated `linux-x86_64` release packaging via GitHub Actions, expanded **Logitech HID++ 2.0** (wired HERO & LIGHTSPEED receivers), **OEM 1D57** (Attack Shark X6/V6) and **Delux M800** Mini/1/2 support, active probe + model cache for the shared `1d57:fa60` dongle, wildcard VID + Bluetooth `udev` rules, and the optional **BLE** GATT base (`0xFEE3`/`0xFEE4`, `feature = "ble"`).
 
 `mousectl` talks directly to the mouse through `/dev/hidraw*` (HID++ 2.0 or the vendor's own protocol) and writes your settings into the
 mouse's **own non-volatile memory**, so DPI, polling rate, button mapping and lighting keep working on any
 computer — with or without `mousectl` running.
 
-- 🖱️ **Multi-device**: Logitech **G203 LIGHTSYNC**, Fantech **Phantom II VX6** and **Attack Shark X11** behind one `MouseDriver` trait — picked automatically in the GUI sidebar, or with `--device` on the CLI.
+- 🖱️ **Multi-device**: Logitech (**G203 LIGHTSYNC** + **HID++ 2.0** wired HERO / LIGHTSPEED), Fantech **Phantom II VX6**, **Attack Shark X11 / X6 / V6** (OEM `1D57`) and **Delux M800** Mini / Mini 1 / Mini 2 behind one `MouseDriver` trait — picked automatically in the GUI sidebar, or with `--device` on the CLI.
 - 🎛️ **GUI** (egui, X11 + Wayland) in the spirit of G HUB — Performance, Assignments, Lighting and Memory/Profiles tabs — with a **dedicated vector drawing of each mouse** and a live animated LED preview. *(UI labels are currently in Brazilian Portuguese.)*
 - ⌨️ **Complete CLI** for scripting and headless use.
 - 🔌 **Plug-and-restore**: a udev rule re-applies your last profile on every plug-in (≈ 0.2 s once the mouse answers).
@@ -41,11 +42,16 @@ computer — with or without `mousectl` running.
 | Mouse | USB ID | Protocol | Status |
 |---|---|---|---|
 | **Logitech G203 LIGHTSYNC** | `046d:c092` | HID++ 2.0 (`0x8100` flash, `0x8071` EEPROM, `0x8081` zones) | ✅ Tested (firmware `U173.02_B0008`, CachyOS + KDE Plasma) |
+| **Logitech HID++ 2.0** (G102/G203 *Prodigy*, wired HERO, LIGHTSPEED receivers) | `046d:c084`, HERO `c083`…`c09d`, LIGHTSPEED `c539`…`c54d` | HID++ 2.0 (`0x8100`/`0x8070`/`0x8071`, receiver slots `1..=6`) | ⚠️ Wired in, **untested** beyond G203 LIGHTSYNC |
 | **Fantech Phantom II VX6** | `30fa:1040` | "Instant" chip, HID Feature report ID 7 ([protocol notes](docs/FANTECH_VX6_PROTOCOL.md)) | ✅ Tested on hardware (LED off/effects verified by eye; DPI/buttons by read-back) |
-| 🆕 **Attack Shark X11** | `1d57:fa55` (cable), `1d57:fa60` (2.4 GHz) | Vendor HID feature reports ([protocol notes](docs/ATTACKSHARK_X11_PROTOCOL.md)) | 🧪 Experimental: partly verified over 2.4 GHz; cable writes untested |
-| Logitech G102/G203 *Prodigy* | `046d:c084` | HID++ 2.0 (via `0x8070`) | ⚠️ Wired in, **untested** |
+| **Attack Shark X11** | `1d57:fa55` (cable), `1d57:fa60` (2.4 GHz) | OEM `1D57` HID feature reports ([protocol notes](docs/ATTACKSHARK_X11_PROTOCOL.md)) | 🧪 Experimental: partly verified over 2.4 GHz; cable writes untested |
+| **Attack Shark X6 / V6 (OEM `1D57`)** | `1d57:fa61` (X6 cable), `1d57:2224` (V6 cable), `1d57:fa60` (2.4 GHz) | OEM `1D57` HID feature reports | 🧪 Experimental (implemented from vendor protocol) |
+| **Delux M800** (Mini / Mini 1 / Mini 2) | `1d57:fa29`/`fa2a`/`fa2b` (cable), `1d57:fa60` (1K), `1d57:fa65` (4K/8K) | OEM `1D57` HID feature reports / 65-byte Output Report (`fa65`) | 🧪 Experimental (implemented from vendor protocol) |
 
-Details for the [VX6](#-fantech-phantom-ii-vx6-30fa1040) and the [X11](#-attack-shark-x11-experimental) are in their own sections below.
+- **Shared `1d57:fa60` dongle probe & cache:** X11, X6, V6 and Delux M800 Mini/1/2 share the `1d57:fa60` 2.4 GHz receiver. `mousectl` runs a read-only active probe (`0x03 <model_byte>` notification / `GetFeature` fallback) and caches the detected model in `~/.config/mousectl/dongle-model-1d57-fa60.toml` so future opens know which model is paired (override anytime with `--device x11|x6|v6|m800|m800-1|m800-2`).
+- **Optional BLE GATT base (`feature = "ble"`):** `src/driver/oem_1d57/ble.rs` adds the Bluetooth LE GATT protocol layer (`0xFEE3` write / `0xFEE4` notify) for OEM `1D57` Bluetooth HOGP IDs (`045E:*`). It is opt-in at compile time (`cargo build --release --features ble`) and off by default.
+
+Details for the [VX6](#-fantech-phantom-ii-vx6-30fa1040) and the [X11 & OEM 1D57](#-attack-shark-x11--oem-1d57-experimental) are in their own sections below.
 
 ## 🚀 Features
 
@@ -117,9 +123,25 @@ Since that overlay lives in RAM, it must be re-applied after every power cycle. 
 
 ## 📦 Installation
 
-**Requirements:** a recent stable Rust toolchain ([rustup](https://rustup.rs)), `systemd`/`udev`, and your desktop's OpenGL stack for the GUI.
+### Pre-built release (`v1.1.1` — recommended)
 
-### Quick (recommended)
+Automated Linux `x86_64` tarballs are built and published via GitHub Actions on every tagged release:
+[github.com/wilianlimasantos/mousectl/releases/tag/v1.1.1](https://github.com/wilianlimasantos/mousectl/releases/tag/v1.1.1)
+
+Download `mousectl-v1.1.1-linux-x86_64.tar.gz` and `mousectl-v1.1.1-linux-x86_64.tar.gz.sha256` from the release page, verify the checksum, and install:
+
+```bash
+sha256sum -c mousectl-v1.1.1-linux-x86_64.tar.gz.sha256
+tar -xzf mousectl-v1.1.1-linux-x86_64.tar.gz
+cd mousectl-v1.1.1-linux-x86_64
+sudo install -Dm755 mousectl /usr/local/bin/mousectl
+sudo install -Dm644 70-mousectl.rules /etc/udev/rules.d/70-mousectl.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+### Build from source (`./install.sh`)
+
+**Requirements:** a recent stable Rust toolchain ([rustup](https://rustup.rs)), `systemd`/`udev`, and your desktop's OpenGL stack for the GUI.
 
 ```bash
 git clone https://github.com/wilianlimasantos/mousectl.git mousectl && cd mousectl
@@ -128,15 +150,13 @@ git clone https://github.com/wilianlimasantos/mousectl.git mousectl && cd mousec
 
 `./install.sh --no-build` reuses an existing build, `./install.sh --uninstall` removes everything it installed (your profiles are kept).
 
-### Manual
+### Manual build
 
 ```bash
-cargo build --release
+cargo build --release   # add `--features ble` to compile the optional BLE GATT base
 sudo install -Dm755 target/release/mousectl /usr/local/bin/mousectl
 sudo install -Dm644 data/70-mousectl.rules /etc/udev/rules.d/70-mousectl.rules
-sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=usb --subsystem-match=hidraw --action=change
-sudo udevadm settle
+sudo udevadm control --reload-rules && sudo udevadm trigger
 # optional launcher + icon (user scope)
 install -Dm644 data/mousectl.desktop ~/.local/share/applications/mousectl.desktop
 install -Dm644 data/mousectl.svg     ~/.local/share/icons/hicolor/scalable/apps/mousectl.svg
@@ -144,9 +164,9 @@ install -Dm644 data/mousectl.svg     ~/.local/share/icons/hicolor/scalable/apps/
 
 Then **unplug and replug the mouse once**. The rule (`data/70-mousectl.rules`) does three things:
 
-1. 🔓 `MODE="0666"` + `TAG+="uaccess"` — non-root access to the mouse's `hidraw` nodes;
-2. 🔋 forces USB `power/control=on` — no autosuspend (a suspend cycle would wipe the 3-Zone overlay);
-3. 🔁 runs `mousectl --restore-last --guard` **once** per plug-in, on the HID++ interface only.
+1. 🔓 `MODE="0666"` + `TAG+="uaccess"` — wildcard VID rules (`046d` Logitech, `1d57` Attack Shark / Delux OEM, `30fa` Fantech) plus Bluetooth HID (`KERNELS=="0005:045E:*"`) for non-root `hidraw` access;
+2. 🔋 forces USB `power/control=on` — no autosuspend on supported mice/receivers (a suspend cycle would wipe the 3-Zone overlay);
+3. 🔁 runs `mousectl --restore-last --guard` **once** per plug-in, on the G102/G203 HID++ interface only.
 
 > The binary must be at `/usr/local/bin/mousectl` (or edit the path in the rule).
 > `mousectl udev-rules` prints the exact rule embedded in your build.
@@ -172,10 +192,10 @@ See [Graphical interface](#-graphical-interface) for what each tab does.
 | `mousectl rgb off\|fixed\|breathing\|cycle\|wave\|three-zone` | G203 lighting (`--no-persist` = temporary) |
 | `mousectl rgb native --mode … --speed 0-6 --brightness 0-7 [--color-mask 1-127]` | VX6 vendor effects (`off` = Mute) |
 | `mousectl mode onboard\|host` | Onboard memory vs host-software control (G203) |
-| `mousectl power` / `sensor` / `battery` / `buttons` / `reset` | Attack Shark X11 ([examples](#-attack-shark-x11-experimental)) |
+| `mousectl power` / `sensor` / `battery` / `buttons` / `reset` | Attack Shark / OEM `1D57` & Delux M800 ([examples](#-attack-shark-x11--oem-1d57-experimental)) |
 | `mousectl udev-rules` | Print the embedded udev rule |
 | `mousectl --restore-last [--guard] [--resync-nv] [--profile-file PATH]` | Re-apply the last saved Logitech profile (what udev runs) |
-| `--device g203\|vx6\|x11\|VID:PID\|#N`, `--vid`, `--pid` | Global: pick one of several connected mice |
+| `--device g203\|vx6\|x11\|x6\|v6\|m800\|VID:PID\|#N`, `--vid`, `--pid` | Global: pick one of several connected mice |
 
 Examples:
 
@@ -211,7 +231,7 @@ mousectl --restore-last --guard                 # ...and keep the 3-Zone overlay
 mousectl --restore-last --resync-nv             # also rewrite the 0x8071 EEPROM (slow, rarely needed)
 ```
 
-Global filters: `--vid 046d --pid c092`, or `--device g203|vx6|x11|VID:PID|#N` to pick one of several connected mice. Every successful Logitech CLI/GUI write also updates
+Global filters: `--vid 046d --pid c092`, or `--device g203|vx6|x11|x6|v6|m800|m800-1|m800-2|VID:PID|#N` to pick one of several connected mice. Every successful Logitech CLI/GUI write also updates
 `~/.config/mousectl/last_profile.toml`, which is what restore reads.
 
 > ℹ️ Named profiles are managed in the GUI (**Memory / Profiles** tab); there is no `profile` subcommand yet.
@@ -245,15 +265,16 @@ mousectl --device 30fa:1040 info                 # explicit VID:PID; also: --dev
 The GUI adapts to the VX6 (only its real LED effects, 6 DPI stages, 5 plain buttons — no 3-zone, colour picker, `0x8081` preview, idle mode or G-Shift) and its Memory tab manages the raw-memory backups (export / import / restore `.bin`). The Logitech restore snapshot
 (`last_profile.toml`) and the udev restore rule are **never** touched by the VX6.
 
-## 🦈 Attack Shark X11 (experimental)
+## 🦈 Attack Shark X11 & OEM `1D57` (experimental)
 
-USB cable (`1d57:fa55`) and 2.4 GHz receiver (`1d57:fa60`), CLI and GUI. The protocol comes from
-static analysis of the vendor app. Over the 2.4 GHz dongle, DPI, lighting mode, polling rate, debounce,
+Supports **Attack Shark X11** (`1d57:fa55` cable, `1d57:fa60` 2.4 GHz), **Attack Shark X6 / V6** (`1d57:fa61` / `1d57:2224` cable, `1d57:fa60` 2.4 GHz) and **Delux M800 Mini / Mini 1 / Mini 2** (`1d57:fa29`/`fa2a`/`fa2b` cable, `1d57:fa60` 1K dongle, `1d57:fa65` 4K/8K dongle), in both CLI and GUI.
+Because X11, X6, V6 and M800 Mini/1/2 share the `1d57:fa60` dongle, `mousectl` probes the paired device automatically and caches the result in `~/.config/mousectl/dongle-model-1d57-fa60.toml` (override with `--device x11|x6|v6|m800|m800-1|m800-2`).
+
+The protocol comes from static analysis of the vendor apps. On the X11 over the 2.4 GHz dongle, DPI, lighting mode, polling rate, debounce,
 angle snap, ripple control and the button map have been written and read back on a real mouse;
-**writing over the cable is still untested**. Battery level works over the dongle. The mouse returns
+**writing over the cable, as well as X6, V6 and Delux M800 hardware writes, are still untested**. Battery level works over the dongle. The mouse returns
 its button map but not macro contents, which are kept in `~/.config/mousectl/x11-buttons.toml`.
-**Macros, the sleep timers and `reset` have not been tried on a mouse yet.** Bluetooth is not
-implemented. Protocol notes: [docs/ATTACKSHARK_X11_PROTOCOL.md](docs/ATTACKSHARK_X11_PROTOCOL.md).
+**Macros, the sleep timers and `reset` have not been tried on a mouse yet.** For Bluetooth (`045E:*`), an optional **BLE GATT base** (`0xFEE3` write / `0xFEE4` notify) is available behind Cargo `feature = "ble"`. Protocol notes: [docs/ATTACKSHARK_X11_PROTOCOL.md](docs/ATTACKSHARK_X11_PROTOCOL.md).
 
 | Area | Support |
 |---|---|
@@ -285,15 +306,17 @@ src/
 ├── main.rs            CLI (clap) + GUI entry point, --restore-last / --guard
 ├── driver/
 │   ├── mod.rs         trait MouseDriver, DriverCaps (capability model), detect_mice()/open_mouse()
-│   ├── logitech_g203.rs   HID++ 2.0 driver (G203 LIGHTSYNC / Prodigy)
-│   ├── fantech_vx6.rs     "Instant" chip driver (Feature report ID 7)
-│   ├── attack_shark_x11.rs          Attack Shark X11 driver
-│   ├── attack_shark_x11_buttons.rs  X11 button map and macros
-│   └── hidpp/         HID++ transport, feature table, 0x8100 profile layout
+│   ├── logitech_hidpp.rs            HID++ 2.0 driver (G203, wired HERO & LIGHTSPEED receivers)
+│   ├── fantech_vx6.rs               "Instant" chip driver (Feature report ID 7)
+│   ├── attack_shark_x11.rs          Attack Shark X11 driver wrapper
+│   ├── attack_shark_x11_buttons.rs  OEM 1D57 button map and macros
+│   ├── delux_m800.rs                Delux M800 Mini / Mini 1 / Mini 2 driver (4K/8K `fa65` dongle)
+│   ├── oem_1d57/      shared OEM 1D57 driver (X11/X6/V6/M800, dongle probe + optional `ble.rs`)
+│   └── hidpp/         HID++ transport, feature table, receiver slot probing, 0x8100 profile layout
 ├── ui/                art.rs (per-model vector drawing) · led_sim.rs (LED effect simulators)
 ├── gui.rs             egui application: tabs, device picker, panels and state
 ├── worker.rs          the one thread that does the GUI's HID I/O
-├── cache.rs           last state read from each mouse, shown on open
+├── cache.rs           last state read from each mouse + shared 1d57:fa60 dongle model cache
 ├── profiles.rs        local profile library (~/.config/mousectl/profiles.toml)
 ├── restore.rs         --restore-last / --guard logic
 ├── hwlock.rs          cross-process hardware lock
@@ -346,10 +369,12 @@ Handy: `udevadm test $(udevadm info -q path -n /dev/hidraw1) add` shows which ru
 ## 🗺️ Roadmap
 
 - [x] Fantech Phantom II VX6 (`30fa:1040`) driver
-- [x] Attack Shark X11 driver (cable + 2.4 GHz, experimental)
-- [ ] Attack Shark X11: verify cable writes and macros on hardware; Bluetooth
+- [x] Attack Shark X11, OEM `1D57` (X6/V6) & Delux M800 (Mini/1/2) drivers (experimental)
+- [x] Logitech HID++ 2.0 expansion (wired HERO & LIGHTSPEED receivers) + shared `1d57:fa60` dongle probe/cache
+- [x] BLE GATT base (`0xFEE3`/`0xFEE4`, opt-in `feature = "ble"`) & wildcard VID + Bluetooth `udev` rules
+- [x] Automated Linux `x86_64` release packaging via GitHub Actions (`tar.gz` + `.sha256`)
+- [ ] Hardware verification for X11 cable writes/macros, X6/V6, Delux M800, BLE end-to-end, and additional Logitech HID++ 2.0 mice
 - [ ] More devices through the `MouseDriver` trait
-- [ ] Other Logitech HID++ 2.0 mice (G102 / G203 Prodigy validation, then more)
 - [ ] `profile` CLI subcommand (list / apply / import / export)
 - [ ] English (and i18n) GUI
 - [ ] Packaging: AUR, `.deb`/`.rpm`, Flatpak
