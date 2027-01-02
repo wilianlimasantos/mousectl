@@ -1,47 +1,47 @@
 name: Release
 
 on:
-push:
-tags:
-  - "v*"
+  push:
+    tags:
+      - "v*"
 
 permissions:
-contents: write
+  contents: write
 
 jobs:
-build-linux:
-runs-on: ubuntu-latest
-steps:
-  - name: Checkout
-    uses: actions/checkout@v4
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-  - name: Instalar dependencias de sistema
-    run: |
-      sudo apt-get update
-      sudo apt-get install -y         libudev-dev libhidapi-dev pkg-config         libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev         libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev libhidapi-dev pkg-config libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
 
-  - name: Instalar Rust stable
-    uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
 
-  - name: Cache do Cargo
-    uses: Swatinem/rust-cache@v2
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
 
-  - name: Compilar release
-    run: cargo build --release --locked
+      - name: Build release
+        run: cargo build --release --locked
 
-  - name: Empacotar tarball e checksum
-    run: |
-      PKG="mousectl-${GITHUB_REF_NAME}-linux-x86_64"
-      mkdir -p "dist/${PKG}"
-      cp target/release/mousectl "dist/${PKG}/"
-      cp data/70-mousectl.rules "dist/${PKG}/"
-      tar -czf "${PKG}.tar.gz" -C dist "${PKG}"
-      sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+      - name: Package tarball and sha256
+        run: |
+          PKG="mousectl-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "dist/${PKG}"
+          cp target/release/mousectl "dist/${PKG}/"
+          cp data/70-mousectl.rules "dist/${PKG}/"
+          tar -czf "${PKG}.tar.gz" -C dist "${PKG}"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
 
-  - name: Publicar Release no GitHub
-    uses: softprops/action-gh-release@v2
-    with:
-      files: |
-        mousectl-${{ github.ref_name }}-linux-x86_64.tar.gz
-        mousectl-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256
-      generate_release_notes: true
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            mousectl-${{ github.ref_name }}-linux-x86_64.tar.gz
+            mousectl-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256
+          generate_release_notes: true
